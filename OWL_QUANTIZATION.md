@@ -6,7 +6,7 @@ Standard supervised fine-tuning minimizes empirical cross-entropy $\mathcal{L}_{
 
 $$\min_{\theta \in \mathbb{R}^P}\; \|\theta\|_1 \qquad \text{subject to} \qquad \mathcal{L}_{\text{train}}(\theta) \le \mathcal{L}_{\text{train}}(\theta_{\text{ref}}) + \epsilon_{\text{tol}}, \qquad \theta_i \in \mathcal{C}_{16}(\theta_{k,i}).$$
 
-This document presents our **OWL-Like Half-Quantization QQN** regime implemented across [`qqn-jax/qqn_jax/regions/half_quantization.py`](./qqn-jax/qqn_jax/regions/half_quantization.py) and [`src/qqn_llm/optimizers/owl_quant.py`](./src/qqn_llm/optimizers/owl_quant.py), generalizing **Orthant-Wise Limited-Memory Quasi-Newton (OWL-QN)** from sign orthants to **half-precision quantization cells**.
+This document presents our **OWL-Like Half-Quantization QQN** regime implemented across [`qqn-jax/qqn_jax/regions/half_quantization.py`](./qqn-jax/qqn_jax/regions/half_quantization.py), [`src/qqn_llm/optimizers/owl_quant.py`](./src/qqn_llm/optimizers/owl_quant.py), [`src/qqn_llm/checkpoint.py`](./src/qqn_llm/checkpoint.py), and [`src/qqn_llm/serve.py`](./src/qqn_llm/serve.py), generalizing **Orthant-Wise Limited-Memory Quasi-Newton (OWL-QN)** from sign orthants to **16-bit (`bfloat16` / `float16`) and per-channel 8-bit (`int8`) quantization cells**—complete with focused stashed Orbax checkpoints for interactive chat (`npm run chat`) and automated behavioral + latency benchmarking.
 
 ### Why Existing Approaches Fail on This Goal
 
@@ -98,7 +98,21 @@ Applying Proposition 1 to both the diagonal metric $H_0^{(k)}$ (giving initial t
 2. **Projection Order & Convex Post-Clip Reconciliation:**
    Along $d(t)$, `NoDecrease` runs *before* `HalfQuantizationRegion` so that the final candidate $\theta_{\text{cand}}(t)$ is strictly cell-feasible (never perturbed off 16-bit boundaries by an unquantized gradient subtraction). Because box clipping can truncate loss-decreasing coordinates more than loss-increasing ones, we decompose $\langle g_k, \theta_{\text{cand}} - \theta_k \rangle = P_+ - P_-$ and convexly scale *only* uphill coordinates ($g_{k,i} s_i > 0$) by $\gamma_+ = \operatorname{clip}((P_- + t b_k) / P_+, 0, 1)$. By convexity of $[q_{\text{lo}}, q_{\text{hi}}]$, $(1 - \gamma_+)\theta_{k,i} + \gamma_+ \theta_{\text{cand}, i}$ stays inside the cell while **100% of loss-favorable 16-bit boundary snaps ($g_{k,i} s_i \le 0$) remain completely untouched**.
 3. **Zero-Sort FSDP Terminal Boundary Hardening (`final_snap`):**
-   On the final step, any residual interior coordinate $\theta_i \in (q_{\text{lo}}, q_{\text{hi}})$ has an inner ($L_1$-shrinking) boundary $q_{\text{inner}}$ and an outer boundary $q_{\text{outer}}$ of opposite displacement sign. Sweeping a sensitivity threshold $|g_i| \le m \cdot \operatorname{rms}(g)$ ($m \in \{\infty, 2, 0.75, 0.25, 0\}$, requiring zero cross-shard sorting!) routes insensitive or loss-aligned coordinates to $q_{\text{inner}}$ and high-sensitivity conflicting coordinates to $q_{\text{outer}}$ (where $g_i(q_{\text{outer}} - \theta_i) < 0$ actively *reduces* $\mathcal{L}_{\text{train}}$), guaranteeing `100.00%` bit-exact 16-bit alignment within $\mathcal{L}_{\text{cap}}$.
+   On the final step, any residual interior coordinate $\theta_i \in (q_{\text{lo}}, q_{\text{hi}})$ has an inner ($L_1$-shrinking) boundary $q_{\text{inner}}$, an outer boundary $q_{\text{outer}}$ of opposite displacement sign, and a nearest boundary $q_{\text{near}}$. Sweeping a sensitivity threshold $|g_i| \le m \cdot \operatorname{rms}(g)$ ($m \in \{\infty, 2, 0.75, 0.25, 0\}$ plus quadratic basin-aware nearest fallback for narrow valleys where $g_i \approx 0$, requiring zero cross-shard sorting!) routes insensitive or loss-aligned coordinates to $q_{\text{inner}}$ and high-sensitivity conflicting coordinates to $q_{\text{outer}}$ / $q_{\text{near}}$, guaranteeing `100.00%` bit-exact lattice alignment within $\mathcal{L}_{\text{cap}}$.
+
+---
+
+### 2.5 Per-Channel Symmetric 8-Bit Integer Lattices (`qtype="int8"`) & Packed Stashed Checkpoints
+
+For real LLMs such as **Gemma 4 E2B**, weight magnitudes vary by over two orders of magnitude across layers (`RMSNorm` scales $> 2.0$ vs. small-variance `GeGLU` projections with $\max |W| \approx 0.05$). A global fixed-range uniform 8-bit grid clips `RMSNorm` gains while starving small-variance matrices to ~4 effective bits.
+
+Instead, `qtype="int8"` (`compute_int8_per_channel_scales`) computes and **freezes** one `float32` scale per row at Stage-2 entry:
+
+$$s_r = \max\!\left(\frac{\max_j |W_{\text{ref}, r, j}|}{126.0},\; 10^{-12}\right), \qquad \mathcal{Q}_{8, r} = \big\{k \cdot s_r \;:\; k \in \{-127, \dots, 0, \dots, +127\}\big\}.$$
+
+- **Exact Zero & Unclipped Outer Headroom:** Dividing by `126.0` (rather than `127.0`) leaves `±127 s_r` available as a valid outer boundary for every row maximum $|W_{\text{ref}, r, j}| = 126 s_r$, while $0 = 0 \cdot s_r \in \mathcal{Q}_{8, r}$ preserves exact sign-orthant refinement.
+- **Stationary Lattice Across Multi-Cell OWL Steps:** Freezing $s_r$ in `HostOWLQuantState.quant_scales` (and passing it as an FSDP-sharded PyTree input with zero MLIR constants) keeps $\mathcal{Q}_{8, r}$ strictly stationary as $\|\theta\|_1$ shrinks, preventing shifting grid boundaries during optimization.
+- **True 1-Byte `int8` Orbax Checkpoint Packing (`save_checkpoint(..., dtype="int8")`):** [`src/qqn_llm/checkpoint.py`](./src/qqn_llm/checkpoint.py) stores each weight tensor on disk/S3 as `{"__q_int8__": jnp.int8, "__q_scale__": jnp.float32}`, cutting Gemma 4 E2B checkpoint storage from **`~18.60 GB` (`float32`) $\to$ `~9.30 GB` (`bfloat16`, `2.0×`) $\to$ `~4.66 GB` (`int8`, `4.0×`)**, and transparently unpacks across any FSDP-to-single-GPU topology inside [`src/qqn_llm/serve.py`](./src/qqn_llm/serve.py).
 
 ---
 
@@ -170,20 +184,80 @@ flowchart LR
 
 ---
 
-## 5. Reproducing Locally & Running 4.65B Gemma 4 E2B on AWS
+### 4.3 Preliminary Full-Weight 4.65B Gemma 4 E2B `float32` AWS Results (`qqn-2026-11-25T13-00-18-902Z`)
+
+On `p4d.24xlarge` (`8× NVIDIA A100-40GB`, 8-way FSDP, `dtype: float32`, `master_dtype: float32`, `micro_batch_size: 8`), full-weight **Gemma 4 E2B** (`4,651,283,747` trainable parameters) executed cleanly with zero OOMs (`5.07s/step` in 128-example Stage 1; `9.15s/step` in 256-example Stage 2; [`runs/qqn-2026-11-25T13-00-18-902Z/summary.md`](./runs/qqn-2026-11-25T13-00-18-902Z/summary.md)):
+
+| Optimizer | Target Grid | Ref Train | Pure Train | No-Worse Viol | Quant Val (PPL) | `‖θ‖₁` | `Δ‖θ‖₁` | Exact Boundary % | Quant L1 Err |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `ptq_rtz_bf16` *(unconstrained cell $L_1$)* | `bfloat16` | `0.4280` | `0.4285` | **`0.00056` *(violated!)* ** | `0.4738` (`1.61`) | `174,825,373.01` | **`-492,997.88`** | `100.00%` | `0.0000` |
+| `ptq_rtn_bf16` *(round-to-nearest PTQ)* | `bfloat16` | `0.4304` | `0.4304` | `0.00000` | `0.4751` (`1.61`) | `175,317,844.63` | `-544.61` | `100.00%` | `0.0000` |
+
+This directly confirms §2.2 at 4.65B scale: `PTQ-RTZ` shrinks $\|\theta\|_1$ by **`-492,997.88`** across a single `bfloat16` cell (`905×` more than `PTQ-RTN`'s `-544.61`) while violating the no-worse calibration loss constraint (`+0.00056`).
+
+---
+
+### 4.4 Focused 16-Bit (`bfloat16`) & 8-Bit (`int8`) Stashed-Model Experiments + Serving Benchmarks
+
+To evaluate both **model behavior** and **inference latency/throughput** directly via `qqn_llm.serve` and `npm run chat`, we provide dedicated single-winner stashed-checkpoint experiments that share the **bit-for-bit identical Stage-1 `float32` reference model** before branching into 16-bit (`bfloat16`) vs. per-channel 8-bit (`int8`) OWL optimization:
+
+- **AWS 4.65B Gemma 4 E2B:** [`configs/gemma4_e2b_owl_quant_16bit.yaml`](./configs/gemma4_e2b_owl_quant_16bit.yaml) (`--mode owl-quant-16bit`, `~9.30 GB` `bfloat16` checkpoint) and [`configs/gemma4_e2b_owl_quant_8bit.yaml`](./configs/gemma4_e2b_owl_quant_8bit.yaml) (`--mode owl-quant-8bit`, `~4.66 GB` packed `int8` checkpoint).
+- **Local GPU Verification (`2,737,920` params, RTX 2080 SUPER):** [`configs/owl_quant_16bit_stash_local.yaml`](./configs/owl_quant_16bit_stash_local.yaml) and [`configs/owl_quant_8bit_stash_local.yaml`](./configs/owl_quant_8bit_stash_local.yaml):
+
+| Focused Stashed Run | Stored Dtype | Disk Size | Ref Train | Quant Train | No-Worse Viol | Quant Val (PPL) | `Δ‖θ‖₁` | Exact Boundary % | Serve Mean Latency (`tok/s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`owl_quant_16bit_stash_local`** | `bfloat16` | `4.07 MB` | `0.4799` | `0.3483` | **`0.00000`** | **`7.3263` (`1519.71`)** | **`-14,646.34` (`-9.3%`)** | **`100.00%`** | `26.3 ms` (**`911.2 tok/s`**) |
+| **`owl_quant_8bit_stash_local`** | `int8` *(per-ch)* | **`2.36 MB` (`-42%`)** | `0.4799` | `0.4772` | **`0.00000`** | **`7.2322` (`1383.26`)** | **`-42,811.19` (`-27.2%`)** | **`100.00%`** | `25.2 ms` (**`950.9 tok/s`**) |
+
+---
+
+## 5. Reproducing, Stashing, Serving & Chatting (16-Bit & 8-Bit Models)
+
+### 5.1 Local GPU Verification (Tests + Stash + Serve + Interactive Chat)
 
 ```bash
-# 1. Run unit & 4-device CPU FSDP tests for HalfQuantizationRegion and OWLQuantRunner
-.venv/bin/pytest qqn-jax/tests/test_half_quantization_region.py tests/test_owl_quant.py -v
+# 1. Run unit, Orbax int8 packing, and 4-device CPU FSDP -> 1-device serve round-trip tests
+PYTHONPATH=src:qqn-jax .venv/bin/pytest qqn-jax/tests/test_half_quantization_region.py tests/test_owl_quant.py -v
 
-# 2. Run local GPU 32-bit -> 16-bit bfloat16 & 8-bit uniform stress benchmarks
-PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.train --config configs/owl_quant_local.yaml
-npm run report -- runs/owl_quant_local
+# 2. Train & stash focused 16-bit (`bfloat16`) and 8-bit (`int8`) models locally
+PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.train --config configs/owl_quant_16bit_stash_local.yaml
+npm run report -- runs/owl_quant_16bit_stash_local
 
-PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.train --config configs/owl_quant_stress_local.yaml
-npm run report -- runs/owl_quant_stress_local
+PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.train --config configs/owl_quant_8bit_stash_local.yaml
+npm run report -- runs/owl_quant_8bit_stash_local
 
-# 3. Preview or launch full-weight Gemma 4 E2B (4.65B params, 8x A100-40GB FSDP) on AWS
-npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant --spot --dry-run
-npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant --spot
+# 3. Run automated behavior + latency/throughput benchmark on each stashed checkpoint
+PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.serve \
+  --checkpoint runs/owl_quant_16bit_stash_local/checkpoints/qqn_owl_halfquant_16bit_final \
+  --eval-auto --port 0 --eval-out runs/owl_quant_16bit_stash_local/eval_summary.json
+
+PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.serve \
+  --checkpoint runs/owl_quant_8bit_stash_local/checkpoints/qqn_owl_halfquant_8bit_final \
+  --eval-auto --port 0 --eval-out runs/owl_quant_8bit_stash_local/eval_summary.json
+
+# 4. Start HTTP inference server (Terminal 1) and chat / run `/bench` (Terminal 2)
+PYTHONPATH=src:qqn-jax .venv/bin/python -m qqn_llm.serve \
+  --checkpoint runs/owl_quant_8bit_stash_local/checkpoints/qqn_owl_halfquant_8bit_final --port 8000
+npm run chat -- --url http://127.0.0.1:8000
+```
+
+### 5.2 Full-Weight 4.65B Gemma 4 E2B on AWS (16-Bit & 8-Bit Stash $\to$ Single-GPU Serve & Chat)
+
+```bash
+# 1. Launch focused 16-bit (~9.30 GB bf16) and 8-bit (~4.66 GB packed int8) Gemma 4 E2B runs (~9 min each on p4d.24xlarge)
+npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-16bit --spot
+npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-8bit  --spot
+
+# 2. Pull telemetry & summary report once finished
+npm run aws:pull -- --run-id <16bit-run-id>
+npm run aws:pull -- --run-id <8bit-run-id>
+
+# 3. Serve either stashed model on a cheap 1-GPU instance (g6.xlarge / g5.xlarge, ~$0.30-$0.35/hr Spot);
+#    `aws:serve` auto-detects the stashed `*_final` checkpoint in S3 and runs GSM8K + coding + latency eval on startup!
+npm run aws:serve -- --run-id <16bit-run-id> --spot
+npm run aws:serve -- --run-id <8bit-run-id>  --spot
+
+# 4. Port-forward via SSM (command printed by `aws:serve`) and test interactively (`/bench`, `/info`, free chat)
+npm run chat -- --url http://127.0.0.1:8000
+npm run chat -- --url http://127.0.0.1:8000 --bench
 ```

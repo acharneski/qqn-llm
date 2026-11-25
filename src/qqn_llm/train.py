@@ -36,6 +36,7 @@ from qqn_llm.optimizers import (
     make_device_quant_telemetry_fn,
     make_round_params_jit,
 )
+from qqn_llm.optimizers.owl_quant import make_compute_int8_scales_jit
 
 
 def _phase_to_opt_cfg(name: str, phase: PhaseConfig) -> OptimizerConfig:
@@ -188,12 +189,7 @@ def _compute_weight_deviation(params, init_params) -> dict[str, float]:
 
 
 def _make_device_weight_deviation_fn(sharded_anchor_params, mesh, num_params: int):
-    """Build an FSDP-resident L1/L2 deviation reducer returning <4 KB of per-leaf scalars.
-
-    Reduces each FSDP-sharded tensor on-device in float32 and accumulates the
-    per-leaf partial sums on host in float64 — avoiding 18.6 GB PCIe transfers
-    every evaluation step.
-    """
+    """Build an FSDP-resident L1/L2 deviation reducer returning <4 KB of per-leaf scalars."""
     replicated = NamedSharding(mesh, P())
 
     @jax.jit
@@ -248,23 +244,83 @@ def _make_device_weight_deviation_fn(sharded_anchor_params, mesh, num_params: in
 def _resolve_quant_eval_spec(exp_cfg: ExperimentConfig, phases: list[PhaseConfig]):
     """Determine quantization telemetry spec if configured globally or by a phase."""
     if exp_cfg.training.quant_eval_qtype is not None:
+        eff_bits = (
+            8
+            if exp_cfg.training.quant_eval_qtype == "int8"
+            else exp_cfg.training.quant_eval_bits
+        )
         return (
             exp_cfg.training.quant_eval_qtype,
-            exp_cfg.training.quant_eval_bits,
+            eff_bits,
             exp_cfg.training.quant_eval_step,
             exp_cfg.training.quant_eval_lo,
             exp_cfg.training.quant_eval_hi,
         )
     for ph in reversed(phases):
         if ph.kind in ("owl_quant", "ptq"):
+            eff_bits = 8 if ph.quant_qtype == "int8" else ph.quant_bits
             return (
                 ph.quant_qtype,
-                ph.quant_bits,
+                eff_bits,
                 ph.quant_step,
                 ph.quant_lo,
                 ph.quant_hi,
             )
     return None
+
+
+def _build_ckpt_metadata(
+    exp_cfg: ExperimentConfig,
+    opt_cfg: OptimizerConfig,
+    *,
+    step: int,
+    val_loss: float,
+    train_loss: float | None,
+    dev: dict[str, float],
+    quant_spec: tuple | None,
+    quant_stats: dict[str, float] | None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "experiment_name": exp_cfg.experiment_name,
+        "optimizer_name": opt_cfg.name,
+        "model_variant": exp_cfg.model.variant,
+        "checkpoint_dtype": exp_cfg.training.checkpoint_dtype,
+        "step": step,
+        "val_loss": val_loss,
+        "best_val_loss": val_loss,
+        "weight_l1_dist": dev["weight_l1_dist"],
+        "weight_l2_dist": dev["weight_l2_dist"],
+        "data_source": exp_cfg.data.source,
+        "jsonl_path": exp_cfg.data.jsonl_path,
+    }
+    if train_loss is not None:
+        meta["train_loss"] = train_loss
+    if exp_cfg.model.variant == "tiny_smoke":
+        meta["tiny_config"] = {
+            "num_layers": exp_cfg.model.tiny_num_layers,
+            "embed_dim": exp_cfg.model.tiny_embed_dim,
+            "hidden_dim": exp_cfg.model.tiny_hidden_dim,
+            "num_heads": exp_cfg.model.tiny_num_heads,
+            "num_kv_heads": exp_cfg.model.tiny_num_kv_heads,
+            "head_dim": exp_cfg.model.tiny_head_dim,
+            "vocab_size": exp_cfg.model.tiny_vocab_size,
+        }
+    if quant_spec is not None and quant_stats:
+        meta["quant_qtype"] = quant_spec[0]
+        meta["quant_bits"] = quant_spec[1]
+        for qk in (
+            "param_l1_norm",
+            "param_l1_delta",
+            "quant_boundary_frac",
+            "quant_l1_error",
+            "quant_val_loss",
+            "quant_val_ppl",
+            "pure_train_loss",
+            "no_worse_violation",
+        ):
+            if qk in quant_stats:
+                meta[qk] = quant_stats[qk]
+    return meta
 
 
 def run_single_optimizer(
@@ -281,9 +337,11 @@ def run_single_optimizer(
     phases = _resolve_phases(exp_cfg, opt_cfg)
     total_planned_steps = sum(p.steps for p in phases)
     quant_spec = _resolve_quant_eval_spec(exp_cfg, phases)
+    is_quant_pipeline = quant_spec is not None and phases[-1].kind in ("owl_quant", "ptq")
 
     quant_telemetry_fn = None
     round_params_jit = None
+    compute_int8_scales_jit = None
     if quant_spec is not None:
         qtype, qbits, qstep, qlo, qhi = quant_spec
         quant_telemetry_fn = make_device_quant_telemetry_fn(
@@ -303,6 +361,10 @@ def run_single_optimizer(
             lo=qlo,
             hi=qhi,
         )
+        if qtype == "int8":
+            compute_int8_scales_jit = make_compute_int8_scales_jit(
+                bundle.param_sharding, bundle.params, bundle.mesh
+            )
 
     print(f"[{opt_cfg.name}] Placing initial parameters onto FSDP mesh...", flush=True)
     params = jax.device_put(
@@ -310,10 +372,13 @@ def run_single_optimizer(
         bundle.param_sharding,
     )
 
+    active_quant_scales = (
+        compute_int8_scales_jit(params) if compute_int8_scales_jit is not None else None
+    )
     init_val = float(eval_loss_jit(params, sharded_val_batch))
     init_quant_stats: dict[str, float] | None = None
     if quant_telemetry_fn is not None:
-        init_quant_stats = quant_telemetry_fn(params)
+        init_quant_stats = quant_telemetry_fn(params, active_quant_scales)
     quant_baseline_stats: dict[str, float] | None = init_quant_stats
     quant_baseline_train_loss: float | None = None
     quant_baseline_val_loss: float | None = init_val
@@ -335,6 +400,7 @@ def run_single_optimizer(
         "weight_l2_rms": 0.0,
     }
     final_quant: dict[str, float] = {}
+    last_train_loss_val: float | None = None
     global_step = 0
     cum_evals = 0
     cum_tokens = 0
@@ -342,15 +408,19 @@ def run_single_optimizer(
 
     for phase_idx, phase in enumerate(phases):
         phase_opt_cfg = _phase_to_opt_cfg(opt_cfg.name, phase)
-        # If entering the final stage of a multi-phase quantization benchmark, anchor
-        # the quantization baseline L1 & loss right at Stage-2 entry across ALL methods!
+        # Anchor quantization baseline L1, scales, and best_val_loss at Stage-2 entry!
         if (
             phase_idx > 0
             and (phase.kind in ("owl_quant", "ptq") or phase_idx == len(phases) - 1)
             and quant_telemetry_fn is not None
         ):
-            quant_baseline_stats = quant_telemetry_fn(params)
+            if compute_int8_scales_jit is not None:
+                active_quant_scales = compute_int8_scales_jit(params)
+            quant_baseline_stats = quant_telemetry_fn(params, active_quant_scales)
             quant_baseline_val_loss = float(eval_loss_jit(params, sharded_val_batch))
+            if is_quant_pipeline and phase.kind in ("owl_quant", "ptq"):
+                # Reset best_val_loss so `_best` checkpoints only select quantized Stage-2 models!
+                best_val_loss = math.inf
 
         sharded_anchor_params = None
         eff_l1_reg = float(exp_cfg.training.l1_reg) + float(phase.l1_weight_decay)
@@ -444,6 +514,10 @@ def run_single_optimizer(
         )
         if host_stepped:
             state = init_fn(params, first_batch, warm_precond=warm_to_use)
+            if hasattr(runner, "get_quant_scales"):
+                runner_scales = runner.get_quant_scales(state)
+                if runner_scales is not None:
+                    active_quant_scales = runner_scales
         else:
             state = init_fn(params, first_batch)
             if warm_to_use is not None and hasattr(runner, "apply_warm_preconditioner"):
@@ -462,9 +536,14 @@ def run_single_optimizer(
             or (phase_idx > 0 and phase_idx == len(phases) - 1 and quant_spec is not None)
         ):
             quant_baseline_train_loss = float(eval_loss_jit(params, raw_first_batch))
+        disp_val = (
+            init_val
+            if phase_idx == 0
+            else (best_val_loss if math.isfinite(best_val_loss) else quant_baseline_val_loss or init_val)
+        )
         print(
             f"[{phase_tag}] init finished in {phase_init_sec:.1f}s "
-            f"(train_loss={float(state.value):.4f}, val_loss={init_val if phase_idx == 0 else best_val_loss:.4f}); starting {phase.steps} steps...",
+            f"(train_loss={float(state.value):.4f}, val_loss={disp_val:.4f}); starting {phase.steps} steps...",
             flush=True,
         )
 
@@ -529,12 +608,13 @@ def run_single_optimizer(
             prev_phase_evals = cur_phase_evals
             cum_evals += delta_evals
             cum_tokens += delta_evals * tokens_per_batch
+            last_train_loss_val = float(metrics["loss"])
 
             rec: dict[str, Any] = {
                 "step": global_step,
                 "phase": phase.name,
                 "phase_step": local_step,
-                "train_loss": float(metrics["loss"]),
+                "train_loss": last_train_loss_val,
                 "grad_norm": float(metrics["grad_norm"]),
                 "num_evals": cum_evals,
                 "tokens_seen": cum_tokens,
@@ -584,9 +664,10 @@ def run_single_optimizer(
                 rec["val_ppl"] = float(math.exp(min(val_loss, 20.0)))
                 rec.update(dev)
 
+                qstats: dict[str, float] | None = None
                 if quant_telemetry_fn is not None and round_params_jit is not None:
-                    qstats = quant_telemetry_fn(params)
-                    q_params = round_params_jit(params)
+                    qstats = quant_telemetry_fn(params, active_quant_scales)
+                    q_params = round_params_jit(params, active_quant_scales)
                     q_train_loss = float(eval_loss_jit(q_params, current_raw_batch))
                     q_val_loss = float(eval_loss_jit(q_params, sharded_val_batch))
                     del q_params
@@ -611,8 +692,19 @@ def run_single_optimizer(
                     rec.update(qstats)
                     final_quant = qstats
 
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
+                # For quantization pipelines, only crown `_best` checkpoints inside the
+                # quantization phase once weights are quantized (never during float32 warmup!).
+                eligible_for_best = (not is_quant_pipeline) or (
+                    phase.kind in ("owl_quant", "ptq")
+                    and (qstats is None or qstats.get("quant_boundary_frac", 0.0) >= 0.999)
+                )
+                score_for_best = (
+                    qstats["quant_val_loss"]
+                    if (is_quant_pipeline and qstats is not None)
+                    else val_loss
+                )
+                if eligible_for_best and score_for_best < best_val_loss:
+                    best_val_loss = score_for_best
                     best_val_step = global_step
                     best_val_evals = cum_evals
                     best_val_weight_l1 = dev["weight_l1_dist"]
@@ -621,26 +713,24 @@ def run_single_optimizer(
                         ckpt_path = output_dir / "checkpoints" / f"{opt_cfg.name}_best"
                         print(
                             f"[{phase_tag}] Saving new best checkpoint -> {ckpt_path} "
-                            f"(val={val_loss:.4f}, dtype={exp_cfg.training.checkpoint_dtype})...",
+                            f"(val={score_for_best:.4f}, dtype={exp_cfg.training.checkpoint_dtype})...",
                             flush=True,
                         )
                         save_checkpoint(
                             params,
                             ckpt_path,
                             dtype=exp_cfg.training.checkpoint_dtype,
-                            metadata={
-                                "experiment_name": exp_cfg.experiment_name,
-                                "optimizer_name": opt_cfg.name,
-                                "model_variant": exp_cfg.model.variant,
-                                "checkpoint_dtype": exp_cfg.training.checkpoint_dtype,
-                                "step": global_step,
-                                "val_loss": val_loss,
-                                "train_loss": rec["train_loss"],
-                                "weight_l1_dist": dev["weight_l1_dist"],
-                                "weight_l2_dist": dev["weight_l2_dist"],
-                                "data_source": exp_cfg.data.source,
-                                "jsonl_path": exp_cfg.data.jsonl_path,
-                            },
+                            quant_scales=active_quant_scales,
+                            metadata=_build_ckpt_metadata(
+                                exp_cfg,
+                                opt_cfg,
+                                step=global_step,
+                                val_loss=score_for_best,
+                                train_loss=rec["train_loss"],
+                                dev=dev,
+                                quant_spec=quant_spec,
+                                quant_stats=qstats,
+                            ),
                         )
 
             history.append(rec)
@@ -671,6 +761,7 @@ def run_single_optimizer(
                     params,
                     output_dir / "checkpoints" / f"{opt_cfg.name}_step_{global_step}",
                     dtype=exp_cfg.training.checkpoint_dtype,
+                    quant_scales=active_quant_scales,
                 )
 
             if should_stop:
@@ -680,7 +771,6 @@ def run_single_optimizer(
                 )
                 break
 
-        # Export diagonal preconditioner (v, step) for seamless Phase-2 handoff before freeing state
         if (
             phase_idx + 1 < len(phases)
             and phases[phase_idx + 1].warm_start_preconditioner
@@ -691,6 +781,9 @@ def run_single_optimizer(
         gc.collect()
 
     del carry_precond
+    if not math.isfinite(best_val_loss):
+        best_val_loss = final_quant.get("quant_val_loss", init_val)
+
     if exp_cfg.training.save_final_checkpoint:
         final_ckpt_path = output_dir / "checkpoints" / f"{opt_cfg.name}_final"
         print(
@@ -698,22 +791,26 @@ def run_single_optimizer(
             f"(dtype={exp_cfg.training.checkpoint_dtype})...",
             flush=True,
         )
-        save_checkpoint(
+        saved_p = save_checkpoint(
             params,
             final_ckpt_path,
             dtype=exp_cfg.training.checkpoint_dtype,
-            metadata={
-                "experiment_name": exp_cfg.experiment_name,
-                "optimizer_name": opt_cfg.name,
-                "model_variant": exp_cfg.model.variant,
-                "checkpoint_dtype": exp_cfg.training.checkpoint_dtype,
-                "step": global_step,
-                "best_val_loss": best_val_loss,
-                "weight_l1_dist": final_dev["weight_l1_dist"],
-                "weight_l2_dist": final_dev["weight_l2_dist"],
-                "data_source": exp_cfg.data.source,
-                "jsonl_path": exp_cfg.data.jsonl_path,
-            },
+            quant_scales=active_quant_scales,
+            metadata=_build_ckpt_metadata(
+                exp_cfg,
+                opt_cfg,
+                step=global_step,
+                val_loss=final_quant.get("quant_val_loss", best_val_loss),
+                train_loss=last_train_loss_val,
+                dev=final_dev,
+                quant_spec=quant_spec,
+                quant_stats=final_quant if final_quant else None,
+            ),
+        )
+        meta_json = json.loads((saved_p / "checkpoint_meta.json").read_text(encoding="utf-8"))
+        print(
+            f"[{opt_cfg.name}] Stashed checkpoint ready ({meta_json.get('checkpoint_size_mb', 0):.2f} MB).",
+            flush=True,
         )
 
     result: dict[str, Any] = {
@@ -771,7 +868,7 @@ def run_single_optimizer(
     out_file = output_dir / f"{opt_cfg.name}.json"
     out_file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
-    del params
+    del params, active_quant_scales
     gc.collect()
     return result
 

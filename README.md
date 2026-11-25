@@ -4,7 +4,7 @@ Experiment harness integrating [`qqn-jax`](./qqn-jax) (Quadratic Quasi-Newton) w
 
 - **Full Experimental Report:** [`RESULTS.md`](./RESULTS.md)
 - **Research Paper Draft:** [`PAPER.md`](./PAPER.md)
-- **OWL-Like Half-Quantization Optimization (`32-bit → 16-bit` + No-Worse Constraint):** [`OWL_QUANTIZATION.md`](./OWL_QUANTIZATION.md)
+- **OWL-Like Half-Quantization Optimization (`32-bit → 16-bit / 8-bit` + Stashed Inference Models):** [`OWL_QUANTIZATION.md`](./OWL_QUANTIZATION.md)
 
 ---
 
@@ -131,8 +131,9 @@ Each run directory contains:
 - `configs/gemma4_e2b_aws_linesearch_suite.yaml` — Mode A (`N=192`, `eval_every: 1`) line-search & `tangent_mode` ablation (`--mode linesearch-suite`).
 - `configs/gemma4_e2b_aws_macro_batch.yaml` — Single-stage Mode B macro-batch sweep (`--mode macro-batch`).
 - `configs/gemma4_e2b_aws_sweep.yaml` — Initial Mode A oracle & anisotropy sweep (`--mode sweep`).
-- `configs/gemma4_e2b_aws_owl_quant.yaml` — **OWL-Like Half-Quantization Benchmark** (`--mode owl-quant`): 32-bit `float32` → 16-bit `bfloat16` lattice regions (`HalfQuantizationRegion`) + $\|\theta\|_1$ minimization under a hard no-worse training-loss constraint (see [`OWL_QUANTIZATION.md`](./OWL_QUANTIZATION.md)).
-- `configs/owl_quant_local.yaml` & `configs/owl_quant_stress_local.yaml` — Local GPU 16-bit `bfloat16` and 8-bit uniform OWL half-quantization benchmarks.
+- `configs/gemma4_e2b_aws_owl_quant.yaml` — **OWL-Like Half-Quantization Multi-Contender Benchmark** (`--mode owl-quant`): 32-bit `float32` → 16-bit `bfloat16` lattice regions (`HalfQuantizationRegion`) + $\|\theta\|_1$ minimization under a hard no-worse training-loss constraint (see [`OWL_QUANTIZATION.md`](./OWL_QUANTIZATION.md)).
+- `configs/gemma4_e2b_owl_quant_16bit.yaml` & `configs/gemma4_e2b_owl_quant_8bit.yaml` — **Focused Stashed-Model OWL Quantization Runs** (`--mode owl-quant-16bit` and `--mode owl-quant-8bit`): share an identical Stage-1 `float32` GSM8K base before stashing loadable 16-bit `bfloat16` (`~9.30 GB`) and packed per-channel 8-bit `int8` (`~4.66 GB`) Orbax checkpoints for `aws:serve` and `npm run chat`.
+- `configs/owl_quant_local.yaml`, `configs/owl_quant_stress_local.yaml`, `configs/owl_quant_16bit_stash_local.yaml`, & `configs/owl_quant_8bit_stash_local.yaml` — Local GPU 16-bit and 8-bit OWL half-quantization benchmarks and stashed-checkpoint experiments.
 
 ## Phase 2 End-Use (Best-of-Breed Fine-Tuning & Inference Serving)
 
@@ -149,5 +150,19 @@ npm run aws:launch -- --instance p4d.24xlarge --mode pokemon-pirate --spot
 npm run aws:serve -- --run-id <train-run-id> --spot
 
 # 4. Port-forward securely via SSM (printed by aws:serve) and chat interactively
+npm run chat -- --url http://127.0.0.1:8000
+```
+
+### OWL Half-Quantized 16-Bit & 8-Bit Stashed Models (Train $\to$ Serve $\to$ Chat & Benchmark)
+
+```bash
+# 1. Stash focused 16-bit (~9.30 GB bf16) and 8-bit (~4.66 GB packed int8) Gemma 4 E2B models to S3
+npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-16bit --spot
+npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-8bit  --spot
+
+# 2. Launch 1-GPU inference server (auto-detects `*_final` checkpoint + runs GSM8K/coding/latency benchmark)
+npm run aws:serve -- --run-id <train-run-id> --spot
+
+# 3. Connect via SSM port-forward and chat or run `/bench` & `/info`
 npm run chat -- --url http://127.0.0.1:8000
 ```

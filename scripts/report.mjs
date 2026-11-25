@@ -24,7 +24,17 @@ if (!fs.existsSync(targetDir)) {
 
 const files = fs
   .readdirSync(targetDir)
-  .filter((f) => f.endsWith(".json") && f !== "summary.json")
+  .filter((f) => {
+    if (!f.endsWith(".json") || f === "summary.json" || f.endsWith("_eval.json") || f === "eval_summary.json") {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(targetDir, f), "utf-8"));
+      return Array.isArray(parsed?.history);
+    } catch {
+      return false;
+    }
+  })
   .sort();
 
 if (files.length === 0) {
@@ -153,7 +163,9 @@ if (hasQuant) {
       const gridLabel =
         r.quantQType === "uniform"
           ? `uniform-${r.quantBits}b`
-          : r.quantQType || "—";
+          : r.quantQType === "int8"
+            ? "int8 (per-ch)"
+            : r.quantQType || "—";
       const bndPct = Number.isFinite(r.boundaryFrac)
         ? `${(r.boundaryFrac * 100).toFixed(2)}%`
         : "—";
@@ -161,6 +173,36 @@ if (hasQuant) {
     }),
     ""
   );
+}
+
+const ckptsRoot = path.join(targetDir, "checkpoints");
+if (fs.existsSync(ckptsRoot)) {
+  const ckptDirs = fs
+    .readdirSync(ckptsRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  if (ckptDirs.length > 0) {
+    mdLines.push("## Stashed Checkpoints", "");
+    for (const cName of ckptDirs) {
+      const metaFile = path.join(ckptsRoot, cName, "checkpoint_meta.json");
+      let detail = "";
+      if (fs.existsSync(metaFile)) {
+        try {
+          const m = JSON.parse(fs.readFileSync(metaFile, "utf-8"));
+          const parts = [];
+          if (m.checkpoint_dtype) parts.push(`dtype=\`${m.checkpoint_dtype}\``);
+          if (m.checkpoint_size_mb != null) parts.push(`size=**${m.checkpoint_size_mb} MB**`);
+          if (m.quant_boundary_frac != null) parts.push(`boundary=${(m.quant_boundary_frac * 100).toFixed(2)}%`);
+          detail = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+        } catch {
+          // ignore
+        }
+      }
+      mdLines.push(`- \`checkpoints/${cName}\`${detail}`);
+    }
+    mdLines.push("");
+  }
 }
 
 const md = mdLines.join("\n");

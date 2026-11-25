@@ -9,7 +9,8 @@ from typing import Any, Literal, Optional
 import yaml
 
 OptimizerKind = Literal["qqn", "adamw", "lbfgs_optax", "owl_quant", "ptq"]
-QuantQType = Literal["bfloat16", "float16", "uniform"]
+QuantQType = Literal["bfloat16", "float16", "int8", "uniform"]
+CheckpointDType = Literal["bfloat16", "float16", "float32", "int8"]
 QuantRegionMode = Literal["half_quant", "midpoint_cell", "orthant", "none"]
 QuantBoundaryMode = Literal["sticky", "owl", "owl_snap"]
 
@@ -53,7 +54,7 @@ class TrainingConfig:
     checkpoint_every: int = 0
     save_best_checkpoint: bool = False
     save_final_checkpoint: bool = False
-    checkpoint_dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    checkpoint_dtype: CheckpointDType = "bfloat16"
     l2_reg: float = 0.0
     l1_reg: float = 0.0
     fsdp_axis_size: int = 1

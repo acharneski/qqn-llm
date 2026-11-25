@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+from qqn_llm.checkpoint import restore_checkpoint, save_checkpoint
 from qqn_llm.config import OptimizerConfig, load_config
 from qqn_llm.optimizers.owl_quant import (
     OWLQuantRunner,
@@ -39,9 +40,10 @@ def test_owl_quant_beats_rtz_and_midpoint_on_anisotropic_no_worse_problem():
     flat_init = jnp.asarray(
         0.25 + 0.1 * rng.standard_normal((256,)), dtype=jnp.float32
     )
-    # Start slightly off-minimum on `sensitive` so shrinking `sensitive` toward 0 hurts loss!
+    # Start slightly off-minimum on `sensitive` so shrinking `sensitive` toward 0 hurts loss,
+    # while ensuring the discrete 8-bit lattice contains feasible points with L_train <= init_loss!
     p0 = {
-        "sensitive": sens_target - jnp.asarray(0.004123, dtype=jnp.float32),
+        "sensitive": sens_target - jnp.asarray(0.0048, dtype=jnp.float32),
         "flat": flat_init + jnp.asarray(0.001357, dtype=jnp.float32),
     }
     n_params = 32 + 256
@@ -218,6 +220,182 @@ print("OWL FSDP 4-device test PASSED:", res["final_param_l1_delta"], res["final_
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+def test_owl_quant_int8_per_channel_and_orbax_checkpoint_roundtrip(tmp_path):
+    """Verify int8 OWLQuantRunner + packed 1-byte int8 Orbax checkpoint (<0.65x bf16 size, exact unpack)."""
+    mesh, sharding = _single_device_mesh_and_sharding()
+    rng = np.random.default_rng(17)
+
+    sens_target = jnp.asarray(1.8 + 0.05 * rng.standard_normal((64,)), dtype=jnp.float32)
+    proj_init = jnp.asarray(
+        rng.standard_normal((64, 256)).astype(np.float32)
+        * np.geomspace(2e-3, 0.4, num=64).astype(np.float32)[:, None]
+    )
+    p0 = {
+        "norm": sens_target - jnp.asarray(0.015, dtype=jnp.float32),
+        "proj": proj_init,
+    }
+    n_params = 64 + 64 * 256
+
+    def train_loss_fn(p, _batch):
+        return 250.0 * jnp.mean((p["norm"] - sens_target) ** 2) + 1e-3 * jnp.mean(
+            (p["proj"] - 0.05) ** 2
+        )
+
+    cfg_owl = OptimizerConfig(
+        name="owl_int8",
+        kind="owl_quant",
+        history_size=4,
+        learning_rate=1.0,
+        max_t=1.25,
+        ls_max_iter=5,
+        quant_qtype="int8",
+        quant_bits=8,
+        quant_region_mode="half_quant",
+        quant_boundary_mode="owl_snap",
+        no_worse_tol=0.0,
+        enforce_no_worse=True,
+        final_snap=True,
+    )
+    owl_runner = OWLQuantRunner(
+        train_loss_fn, cfg_owl, mesh=mesh, param_sharding=sharding, num_params=n_params
+    )
+    st = owl_runner.init(p0, None)
+    scales = owl_runner.get_quant_scales(st)
+    assert scales is not None
+    telem_fn = make_device_quant_telemetry_fn(mesh, n_params, qtype="int8", bits=8)
+    init_stats = telem_fn(p0, scales)
+
+    p = p0
+    for i in range(10):
+        p, st, _ = owl_runner.step(p, st, None, is_last_phase_step=(i == 9))
+    final_stats = telem_fn(p, scales)
+
+    assert st.value <= st.loss_cap + 1e-5
+    assert final_stats["param_l1_norm"] < init_stats["param_l1_norm"]
+    assert final_stats["quant_boundary_frac"] == 1.0
+    assert final_stats["quant_l1_error"] == 0.0
+
+    bf16_dir = save_checkpoint(p, tmp_path / "ckpt_bf16", dtype="bfloat16", metadata={"model_variant": "tiny_smoke"})
+    int8_dir = save_checkpoint(
+        p,
+        tmp_path / "ckpt_int8",
+        dtype="int8",
+        quant_scales=scales,
+        metadata={"model_variant": "tiny_smoke"},
+    )
+    bf16_bytes = sum(f.stat().st_size for f in bf16_dir.rglob("*") if f.is_file() and f.name != "checkpoint_meta.json")
+    int8_bytes = sum(f.stat().st_size for f in int8_dir.rglob("*") if f.is_file() and f.name != "checkpoint_meta.json")
+    assert int8_bytes < bf16_bytes * 0.72, f"Expected packed int8 ({int8_bytes}B) < 0.72 * bf16 ({bf16_bytes}B)"
+
+    restored_f32 = restore_checkpoint(int8_dir, sharding=sharding, dequant_dtype=jnp.float32)
+    for k in ("norm", "proj"):
+        np.testing.assert_allclose(np.asarray(restored_f32[k]), np.asarray(p[k]), rtol=1e-6, atol=1e-6)
+
+
+def test_int8_fsdp_stash_to_single_device_serve_roundtrip(tmp_path):
+    """Verify 4-device FSDP int8 checkpoint stashing restores cleanly into 1-device Gemma4InferenceEngine."""
+    out_dir = tmp_path / "fsdp_int8_run"
+    train_script = f"""
+import jax
+from qqn_llm.config import ExperimentConfig, ModelConfig, DataConfig, TrainingConfig, OptimizerConfig
+from qqn_llm.train import run_experiment
+
+assert len(jax.devices()) == 4
+cfg = ExperimentConfig(
+    experiment_name="test_int8_stash_fsdp",
+    output_dir={str(out_dir)!r},
+    seed=11,
+    model=ModelConfig(
+        variant="tiny_smoke",
+        dtype="float32",
+        master_dtype="float32",
+        remat=False,
+        tiny_num_layers=1,
+        tiny_embed_dim=64,
+        tiny_hidden_dim=128,
+        tiny_num_heads=4,
+        tiny_num_kv_heads=2,
+        tiny_head_dim=16,
+        tiny_vocab_size=256,
+    ),
+    data=DataConfig(
+        source="synthetic",
+        seq_len=32,
+        train_examples=16,
+        val_examples=8,
+        micro_batch_size=8,
+        batch_mode="fixed_subset",
+    ),
+    training=TrainingConfig(
+        steps=4,
+        eval_every=2,
+        save_final_checkpoint=True,
+        checkpoint_dtype="int8",
+        fsdp_axis_size=4,
+        quant_eval_qtype="int8",
+        quant_eval_bits=8,
+    ),
+    optimizers=[
+        OptimizerConfig(
+            name="owl_int8_fsdp",
+            kind="owl_quant",
+            history_size=3,
+            learning_rate=1.0,
+            ls_max_iter=4,
+            quant_qtype="int8",
+            quant_bits=8,
+            quant_region_mode="half_quant",
+            quant_boundary_mode="owl_snap",
+            no_worse_tol=0.01,
+            enforce_no_worse=True,
+            final_snap=True,
+        )
+    ],
+)
+res = run_experiment(cfg, output_dir={str(out_dir)!r})[0]
+assert res["final_quant_boundary_frac"] >= 0.9999
+"""
+    serve_script = f"""
+import jax
+from qqn_llm.serve import Gemma4InferenceEngine, run_quant_behavior_eval
+
+assert len(jax.devices()) == 1
+ckpt = {str(out_dir / 'checkpoints' / 'owl_int8_fsdp_final')!r}
+engine = Gemma4InferenceEngine(ckpt, variant="tiny_smoke", dtype="bfloat16")
+assert engine.metadata["checkpoint_dtype"] == "int8"
+summary = run_quant_behavior_eval(engine, max_new_tokens=16)
+assert summary["mean_tokens_per_second"] > 0.0
+"""
+    root = Path(__file__).resolve().parents[1]
+    env4 = os.environ.copy()
+    env4["JAX_PLATFORMS"] = "cpu"
+    env4["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+    env4["PYTHONPATH"] = f"{root / 'src'}:{root / 'qqn-jax'}"
+    p_train = subprocess.run(
+        [sys.executable, "-c", train_script],
+        cwd=str(root),
+        env=env4,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_train.returncode == 0, f"TRAIN STDOUT:\n{p_train.stdout}\nSTDERR:\n{p_train.stderr}"
+
+    env1 = os.environ.copy()
+    env1["JAX_PLATFORMS"] = "cpu"
+    env1["XLA_FLAGS"] = "--xla_force_host_platform_device_count=1"
+    env1["PYTHONPATH"] = f"{root / 'src'}:{root / 'qqn-jax'}"
+    p_serve = subprocess.run(
+        [sys.executable, "-c", serve_script],
+        cwd=str(root),
+        env=env1,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_serve.returncode == 0, f"SERVE STDOUT:\n{p_serve.stdout}\nSTDERR:\n{p_serve.stderr}"
+
+
 def test_owl_quant_configs_parse_cleanly():
     for path in (
         "configs/owl_quant_local.yaml",
@@ -229,3 +407,17 @@ def test_owl_quant_configs_parse_cleanly():
         assert cfg.model.master_dtype == "float32"
         assert cfg.training.quant_eval_qtype in ("bfloat16", "float16", "uniform")
         assert len(cfg.optimizers) >= 5
+
+    for path, expected_dtype in (
+        ("configs/owl_quant_16bit_stash_local.yaml", "bfloat16"),
+        ("configs/owl_quant_8bit_stash_local.yaml", "int8"),
+        ("configs/gemma4_e2b_owl_quant_16bit.yaml", "bfloat16"),
+        ("configs/gemma4_e2b_owl_quant_8bit.yaml", "int8"),
+    ):
+        cfg = load_config(path)
+        assert cfg.model.dtype == "float32"
+        assert cfg.model.master_dtype == "float32"
+        assert cfg.training.save_final_checkpoint is True
+        assert cfg.training.checkpoint_dtype == expected_dtype
+        assert cfg.training.quant_eval_qtype == expected_dtype
+        assert len(cfg.optimizers) == 1

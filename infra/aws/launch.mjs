@@ -22,6 +22,8 @@ const DEFAULT_REGIONS = ["us-east-1", "us-east-2", "us-west-2", "eu-west-1"];
 const MODE_CONFIGS = {
   refined: "configs/gemma4_e2b_aws_refined.yaml",
   "owl-quant": "configs/gemma4_e2b_aws_owl_quant.yaml",
+  "owl-quant-16bit": "configs/gemma4_e2b_owl_quant_16bit.yaml",
+  "owl-quant-8bit": "configs/gemma4_e2b_owl_quant_8bit.yaml",
   "two-phase": "configs/gemma4_e2b_aws_two_phase.yaml",
   "linesearch-suite": "configs/gemma4_e2b_aws_linesearch_suite.yaml",
   "macro-batch": "configs/gemma4_e2b_aws_macro_batch.yaml",
@@ -528,14 +530,48 @@ function cmdPull(flags) {
   }
 }
 
+function resolveCheckpointName(bucket, runId, explicitCkpt, { dryRun = false } = {}) {
+  if (explicitCkpt) return explicitCkpt;
+  if (runId) {
+    const localCkptsDir = path.resolve(process.cwd(), "runs", runId, "checkpoints");
+    if (fs.existsSync(localCkptsDir)) {
+      const dirs = fs
+        .readdirSync(localCkptsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name);
+      const preferred = dirs.find((d) => d.endsWith("_final")) || dirs.find((d) => d.endsWith("_best")) || dirs[0];
+      if (preferred) return preferred;
+    }
+    if (!dryRun) {
+      try {
+        const lsOut = runAws(["s3", "ls", `s3://${bucket}/qqn-llm/runs/${runId}/checkpoints/`]);
+        const dirs = lsOut
+          .split("\n")
+          .map((line) => line.trim().match(/^PRE\s+([^/]+)\/$/)?.[1])
+          .filter(Boolean);
+        const preferred = dirs.find((d) => d.endsWith("_final")) || dirs.find((d) => d.endsWith("_best")) || dirs[0];
+        if (preferred) {
+          console.log(`Auto-detected checkpoint in S3: ${preferred}`);
+          return preferred;
+        }
+      } catch {
+        // Fall back to default checkpoint name below
+      }
+    }
+  }
+  return "qqn_two_stage_precond_best";
+}
+
 function buildServeUserData({
   bundleS3Uri,
   checkpointUri,
   bucket,
   serveId,
   port,
+  serveDtype,
+  evalMode,
   maxWallMinutes,
-  evalPokemonPirate,
+  evalOnStart,
   autoTerminate,
 }) {
   const shutdownCmd = autoTerminate ? "sudo shutdown -h now" : "true";
@@ -547,8 +583,11 @@ export RUN_ID="${serveId}"
 export S3_BUCKET="${bucket}"
 export CHECKPOINT_URI="${checkpointUri}"
 export SERVE_PORT="${port}"
+export SERVE_DTYPE="${serveDtype}"
+export EVAL_MODE="${evalMode}"
 export MAX_WALL_MINUTES="${maxWallMinutes}"
-export EVAL_POKEMON_PIRATE="${evalPokemonPirate ? "1" : "0"}"
+export EVAL_ON_START="${evalOnStart ? "1" : "0"}"
+export EVAL_POKEMON_PIRATE="${evalOnStart ? "1" : "0"}"
 
 upload_boot_log_and_exit() {
   local rc=$?
@@ -618,19 +657,21 @@ function cmdServe(flags) {
       : ["g6.xlarge", "g5.xlarge", "g6e.xlarge"];
   const bucket = flags.bucket || lastRun?.bucket || DEFAULT_BUCKET;
   const runId = flags["run-id"] || lastRun?.runId;
-  const ckptName = flags.checkpoint || "qqn_two_stage_precond_best";
+  const dryRun = Boolean(flags["dry-run"]);
+  const ckptName = resolveCheckpointName(bucket, runId, flags.checkpoint, { dryRun });
   const checkpointUri = flags["checkpoint-uri"] || (runId ? `s3://${bucket}/qqn-llm/runs/${runId}/checkpoints/${ckptName}` : null);
   if (!checkpointUri) {
     console.error("Error: pass --run-id <train-run-id> or --checkpoint-uri <s3://...>");
     process.exit(1);
   }
   const port = Number(flags.port || 8000);
+  const serveDtype = flags.dtype || "bfloat16";
+  const evalMode = flags["eval-mode"] || "auto";
   const maxWallMinutes = Number(flags["max-wall-minutes"] || 120);
   const volumeGb = Number(flags["volume-gb"] || 200);
   const spotRequested = Boolean(flags.spot);
   const fallbackOnDemand = Boolean(flags["fallback-on-demand"]);
-  const dryRun = Boolean(flags["dry-run"]);
-  const evalPokemonPirate = flags["no-eval"] ? false : true;
+  const evalOnStart = flags["no-eval"] ? false : true;
   const autoTerminate = flags["no-auto-terminate"] ? false : true;
   const iamProfile = flags["iam-profile"] || process.env.QQN_AWS_IAM_PROFILE || DEFAULT_IAM_PROFILE;
   const keyName = flags["key-name"] || process.env.QQN_AWS_KEY_NAME;
@@ -656,8 +697,10 @@ function cmdServe(flags) {
     bucket,
     serveId,
     port,
+    serveDtype,
+    evalMode,
     maxWallMinutes,
-    evalPokemonPirate,
+    evalOnStart,
     autoTerminate,
   });
   const userDataB64 = Buffer.from(userData, "utf-8").toString("base64");
@@ -817,11 +860,11 @@ function printHelp() {
 Commands:
   cost       Estimate On-Demand & Spot cost (--instance, --hours)
   launch     Bundle local code & data to S3 and launch EC2 GPU training instance
-             (--instance, [--mode refined|two-phase|linesearch-suite|macro-batch|sweep|pokemon-pirate|g6e],
+             (--instance, [--mode owl-quant-16bit|owl-quant-8bit|owl-quant|refined|two-phase|linesearch-suite|macro-batch|sweep|pokemon-pirate|g6e],
               [--config], [--bucket], [--regions ...], [--spot], [--max-wall-minutes], [--dry-run])
-  serve      Launch single-GPU Gemma 4 inference server from an S3 checkpoint
-             (--run-id <train-run-id>, [--checkpoint qqn_two_stage_precond_best],
-              [--instance g6e.xlarge], [--port 8000], [--spot], [--dry-run])
+  serve      Launch single-GPU Gemma 4 inference server from an S3 checkpoint (auto-detects stashed checkpoint)
+             (--run-id <train-run-id>, [--checkpoint <name>], [--dtype bfloat16|float32],
+              [--instance g6.xlarge], [--port 8000], [--spot], [--dry-run])
   status     List all EC2 instances tagged Project=qqn-llm across tracked regions
   tail       Print latest live train.log synced to S3 (--run-id, [--lines 60], [--user-data])
   logs       List all S3 artifacts for a run (--run-id, [--bucket])
