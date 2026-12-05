@@ -33,8 +33,12 @@ from qqn_llm.optimizers import (
     OptaxLBFGSRunner,
     PTQRunner,
     QQNRunner,
+    build_quant_target_mask,
     make_device_quant_telemetry_fn,
     make_round_params_jit,
+    merge_quant_scales,
+    merge_quant_target_masks,
+    summarize_quant_target_mask,
 )
 from qqn_llm.optimizers.owl_quant import make_compute_int8_scales_jit
 
@@ -77,6 +81,8 @@ def _phase_to_opt_cfg(name: str, phase: PhaseConfig) -> OptimizerConfig:
         cell_scaled_metric=phase.cell_scaled_metric,
         final_snap=phase.final_snap,
         ptq_mode=phase.ptq_mode,
+        quant_include=list(phase.quant_include),
+        quant_exclude=list(phase.quant_exclude),
     )
 
 
@@ -125,6 +131,8 @@ def _resolve_phases(exp_cfg: ExperimentConfig, opt_cfg: OptimizerConfig) -> list
             cell_scaled_metric=opt_cfg.cell_scaled_metric,
             final_snap=opt_cfg.final_snap,
             ptq_mode=opt_cfg.ptq_mode,
+            quant_include=list(opt_cfg.quant_include),
+            quant_exclude=list(opt_cfg.quant_exclude),
         )
     ]
 
@@ -146,6 +154,7 @@ def _make_runner(loss_fn, opt_cfg: OptimizerConfig, total_steps: int, bundle: Mo
             param_sharding=bundle.param_sharding,
             num_params=bundle.num_params,
             total_steps=total_steps,
+            params_like=bundle.params,
         )
     if opt_cfg.kind == "ptq":
         return PTQRunner(
@@ -153,6 +162,7 @@ def _make_runner(loss_fn, opt_cfg: OptimizerConfig, total_steps: int, bundle: Mo
             opt_cfg,
             mesh=bundle.mesh,
             param_sharding=bundle.param_sharding,
+            params_like=bundle.params,
         )
     if opt_cfg.kind == "adamw":
         return AdamWRunner(loss_fn, opt_cfg, total_steps=total_steps)
@@ -311,6 +321,8 @@ def _build_ckpt_metadata(
         for qk in (
             "param_l1_norm",
             "param_l1_delta",
+            "quant_target_params",
+            "quant_target_frac",
             "quant_boundary_frac",
             "quant_l1_error",
             "quant_val_loss",
@@ -339,6 +351,36 @@ def run_single_optimizer(
     quant_spec = _resolve_quant_eval_spec(exp_cfg, phases)
     is_quant_pipeline = quant_spec is not None and phases[-1].kind in ("owl_quant", "ptq")
 
+    phase_quant_masks = []
+    for ph in phases:
+        if ph.kind in ("owl_quant", "ptq"):
+            if ph.quant_include or ph.quant_exclude:
+                phase_quant_masks.append(
+                    build_quant_target_mask(
+                        bundle.params, ph.quant_include, ph.quant_exclude
+                    )
+                )
+            else:
+                phase_quant_masks = []
+                break
+    union_quant_mask = (
+        merge_quant_target_masks(phase_quant_masks) if phase_quant_masks else None
+    )
+    if union_quant_mask is None and (opt_cfg.quant_include or opt_cfg.quant_exclude):
+        union_quant_mask = build_quant_target_mask(
+            bundle.params, opt_cfg.quant_include, opt_cfg.quant_exclude
+        )
+    if union_quant_mask is not None:
+        msum = summarize_quant_target_mask(bundle.params, union_quant_mask)
+        bf16_kept = msum["total_params"] - msum["target_params"]
+        print(
+            f"[{opt_cfg.name}] Selective quantization target: "
+            f"{msum['target_params']:,} / {msum['total_params']:,} params "
+            f"({msum['target_frac']*100:.1f}%, {msum['target_leaves']}/{msum['total_leaves']} tensors); "
+            f"keeping {bf16_kept:,} params in bfloat16.",
+            flush=True,
+        )
+
     quant_telemetry_fn = None
     round_params_jit = None
     compute_int8_scales_jit = None
@@ -352,6 +394,8 @@ def run_single_optimizer(
             step=qstep,
             lo=qlo,
             hi=qhi,
+            target_mask=union_quant_mask,
+            params_like=bundle.params,
         )
         round_params_jit = make_round_params_jit(
             bundle.param_sharding,
@@ -360,10 +404,14 @@ def run_single_optimizer(
             step=qstep,
             lo=qlo,
             hi=qhi,
+            target_mask=union_quant_mask,
         )
         if qtype == "int8":
             compute_int8_scales_jit = make_compute_int8_scales_jit(
-                bundle.param_sharding, bundle.params, bundle.mesh
+                bundle.param_sharding,
+                bundle.params,
+                bundle.mesh,
+                target_mask=union_quant_mask,
             )
 
     print(f"[{opt_cfg.name}] Placing initial parameters onto FSDP mesh...", flush=True)
@@ -405,12 +453,16 @@ def run_single_optimizer(
     cum_evals = 0
     cum_tokens = 0
     carry_precond: tuple[Any, int] | None = None
+    seen_quant_phase = False
 
     for phase_idx, phase in enumerate(phases):
         phase_opt_cfg = _phase_to_opt_cfg(opt_cfg.name, phase)
-        # Anchor quantization baseline L1, scales, and best_val_loss at Stage-2 entry!
+        # Re-anchor quantization baseline L1 & scales ONLY when transitioning out of
+        # a non-quantization float32 warmup stage (never overwrite frozen scales from
+        # an earlier progressive quantization phase!).
         if (
             phase_idx > 0
+            and not seen_quant_phase
             and (phase.kind in ("owl_quant", "ptq") or phase_idx == len(phases) - 1)
             and quant_telemetry_fn is not None
         ):
@@ -418,9 +470,16 @@ def run_single_optimizer(
                 active_quant_scales = compute_int8_scales_jit(params)
             quant_baseline_stats = quant_telemetry_fn(params, active_quant_scales)
             quant_baseline_val_loss = float(eval_loss_jit(params, sharded_val_batch))
-            if is_quant_pipeline and phase.kind in ("owl_quant", "ptq"):
-                # Reset best_val_loss so `_best` checkpoints only select quantized Stage-2 models!
-                best_val_loss = math.inf
+        if (
+            phase_idx > 0
+            and is_quant_pipeline
+            and phase.kind in ("owl_quant", "ptq")
+            and (not seen_quant_phase or phase_idx == len(phases) - 1)
+        ):
+            # Reset best_val_loss so `_best` checkpoints only select fully quantized models!
+            best_val_loss = math.inf
+        if phase.kind in ("owl_quant", "ptq"):
+            seen_quant_phase = True
 
         sharded_anchor_params = None
         eff_l1_reg = float(exp_cfg.training.l1_reg) + float(phase.l1_weight_decay)
@@ -506,10 +565,16 @@ def run_single_optimizer(
             if phase.kind in ("qqn", "owl_quant")
             else (phase.ptq_mode if phase.kind == "ptq" else "-")
         )
+        phase_target_note = ""
+        if hasattr(runner, "get_target_mask") and runner.get_target_mask() is not None:
+            pms = summarize_quant_target_mask(bundle.params, runner.get_target_mask())
+            phase_target_note = (
+                f", target={pms['target_params']:,}p ({pms['target_frac']*100:.1f}%)"
+            )
         print(
             f"[{phase_tag}] Compiling & running init (kind={phase.kind}, "
             f"oracle={oracle_label}, "
-            f"batch shape={raw_first_batch['input_ids'].shape}, inner={phase.inner_steps_per_batch}{warm_note})...",
+            f"batch shape={raw_first_batch['input_ids'].shape}, inner={phase.inner_steps_per_batch}{warm_note}{phase_target_note})...",
             flush=True,
         )
         if host_stepped:
@@ -517,7 +582,14 @@ def run_single_optimizer(
             if hasattr(runner, "get_quant_scales"):
                 runner_scales = runner.get_quant_scales(state)
                 if runner_scales is not None:
-                    active_quant_scales = runner_scales
+                    r_mask = (
+                        runner.get_target_mask()
+                        if hasattr(runner, "get_target_mask")
+                        else None
+                    )
+                    active_quant_scales = merge_quant_scales(
+                        active_quant_scales, runner_scales, r_mask
+                    )
         else:
             state = init_fn(params, first_batch)
             if warm_to_use is not None and hasattr(runner, "apply_warm_preconditioner"):
@@ -721,6 +793,7 @@ def run_single_optimizer(
                             ckpt_path,
                             dtype=exp_cfg.training.checkpoint_dtype,
                             quant_scales=active_quant_scales,
+                            quant_mask=union_quant_mask,
                             metadata=_build_ckpt_metadata(
                                 exp_cfg,
                                 opt_cfg,
@@ -762,6 +835,7 @@ def run_single_optimizer(
                     output_dir / "checkpoints" / f"{opt_cfg.name}_step_{global_step}",
                     dtype=exp_cfg.training.checkpoint_dtype,
                     quant_scales=active_quant_scales,
+                    quant_mask=union_quant_mask,
                 )
 
             if should_stop:
@@ -796,6 +870,7 @@ def run_single_optimizer(
             final_ckpt_path,
             dtype=exp_cfg.training.checkpoint_dtype,
             quant_scales=active_quant_scales,
+            quant_mask=union_quant_mask,
             metadata=_build_ckpt_metadata(
                 exp_cfg,
                 opt_cfg,
@@ -855,6 +930,10 @@ def run_single_optimizer(
         )
         result["final_param_l1_norm"] = final_quant["param_l1_norm"]
         result["final_param_l1_delta"] = final_quant["param_l1_delta"]
+        result["quant_target_params"] = int(
+            final_quant.get("quant_target_params", bundle.num_params)
+        )
+        result["quant_target_frac"] = final_quant.get("quant_target_frac", 1.0)
         result["final_quant_boundary_frac"] = final_quant["quant_boundary_frac"]
         result["final_quant_l1_error"] = final_quant["quant_l1_error"]
         result["final_quant_max_error"] = final_quant["quant_max_error"]

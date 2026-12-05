@@ -19,6 +19,14 @@ OUT_DIR="runs/${RUN_ID}"
 mkdir -p "${OUT_DIR}"
 LOG_FILE="${OUT_DIR}/serve.log"
 
+# Guard 16 GiB single-GPU instances (g6.xlarge / g5.xlarge) against transient host-RAM spikes
+MEM_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 65536000)
+SWAP_KB=$(awk '/SwapTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "${MEM_KB}" -lt 28000000 ] && [ "${SWAP_KB}" -eq 0 ] && [ ! -f /var/tmp/qqn_swap ]; then
+  echo "[qqn-llm-serve] Enabling 8G EBS swapfile for 16 GiB host-RAM safety..." | tee -a "${LOG_FILE}"
+  (fallocate -l 8G /var/tmp/qqn_swap && chmod 600 /var/tmp/qqn_swap && mkswap /var/tmp/qqn_swap >/dev/null && swapon /var/tmp/qqn_swap) || true
+fi
+
 sync_logs() {
   if [ -n "${S3_BUCKET}" ]; then
     aws s3 sync "${OUT_DIR}" "s3://${S3_BUCKET}/qqn-llm/serve/${RUN_ID}/" --only-show-errors || true

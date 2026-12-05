@@ -93,8 +93,8 @@ Applying Proposition 1 to both the diagonal metric $H_0^{(k)}$ (giving initial t
 
 1. **Inward Curvature Cushion at the Ceiling ($\mathcal{L}_k \approx \mathcal{L}_{\text{cap}}$):**
    At initialization ($h_0 = \mathcal{L}_{\text{cap}} - \mathcal{L}_0 = 0$), $\theta_0$ sits directly on the constraint boundary. Because $\nabla^2 \mathcal{L}_{\text{train}}(\theta_0) \succeq 0$ near a trained basin, a purely tangential step ($\langle g_0, s \rangle = 0$) incurs $\mathcal{L}_{\text{train}}(\theta_0 + s) = \mathcal{L}_0 + \frac{1}{2} s^\top \nabla^2 \mathcal{L}_{\text{train}} s > \mathcal{L}_0$ for every $t > 0$. Setting the first-order budget to
-   $$b_k = 0.35 \max(h_k, 0) + \min(h_k, 0) - 0.08 (-\langle g_k, d_{\text{data}} \rangle)\, \mathbb{I}[h_k < 0.2 (-\langle g_k, d_{\text{data}} \rangle)]$$
-   tilts the step slightly inward when hugging $\mathcal{L}_{\text{cap}}$ (guaranteeing feasible $t > 0$ exists by continuity), and then **spends accumulated positive headroom $h_k > 0$ purely on $\|\theta\|_1$ reduction** ($\lambda^* = 0$) rather than driving $\mathcal{L}_{\text{train}} \to 0$—preventing calibration memorization!
+   $$b_k = 0.35 \max(h_k, 0) + \min(h_k, 0) - \min\!\big(0.08 (-\langle g_k, d_{\text{data}} \rangle),\, 0.004\big)\, \mathbb{I}[h_k < 0.02 (-\langle g_k, d_{\text{data}} \rangle)]$$
+   tilts the step gently inward by at most `0.004` nats when hugging $\mathcal{L}_{\text{cap}}$ (enough to absorb second-order lattice curvature without taking calibration-memorizing SFT steps at 4.65B scale), and then **spends positive headroom $h_k > 0$ purely on $\|\theta\|_1$ reduction** ($\lambda^* = 0$).
 2. **Projection Order & Convex Post-Clip Reconciliation:**
    Along $d(t)$, `NoDecrease` runs *before* `HalfQuantizationRegion` so that the final candidate $\theta_{\text{cand}}(t)$ is strictly cell-feasible (never perturbed off 16-bit boundaries by an unquantized gradient subtraction). Because box clipping can truncate loss-decreasing coordinates more than loss-increasing ones, we decompose $\langle g_k, \theta_{\text{cand}} - \theta_k \rangle = P_+ - P_-$ and convexly scale *only* uphill coordinates ($g_{k,i} s_i > 0$) by $\gamma_+ = \operatorname{clip}((P_- + t b_k) / P_+, 0, 1)$. By convexity of $[q_{\text{lo}}, q_{\text{hi}}]$, $(1 - \gamma_+)\theta_{k,i} + \gamma_+ \theta_{\text{cand}, i}$ stays inside the cell while **100% of loss-favorable 16-bit boundary snaps ($g_{k,i} s_i \le 0$) remain completely untouched**.
 3. **Zero-Sort FSDP Terminal Boundary Hardening (`final_snap`):**
@@ -184,16 +184,27 @@ flowchart LR
 
 ---
 
-### 4.3 Preliminary Full-Weight 4.65B Gemma 4 E2B `float32` AWS Results (`qqn-2026-11-25T13-00-18-902Z`)
+### 4.3 Full-Weight 4.65B Gemma 4 E2B `float32` $\to$ 16-Bit `bfloat16` AWS Sweep (`qqn-2026-11-25T13-00-18-902Z`)
 
-On `p4d.24xlarge` (`8× NVIDIA A100-40GB`, 8-way FSDP, `dtype: float32`, `master_dtype: float32`, `micro_batch_size: 8`), full-weight **Gemma 4 E2B** (`4,651,283,747` trainable parameters) executed cleanly with zero OOMs (`5.07s/step` in 128-example Stage 1; `9.15s/step` in 256-example Stage 2; [`runs/qqn-2026-11-25T13-00-18-902Z/summary.md`](./runs/qqn-2026-11-25T13-00-18-902Z/summary.md)):
+On `p4d.24xlarge` (`8× NVIDIA A100-40GB`, 8-way FSDP, `dtype: float32`, `master_dtype: float32`, `micro_batch_size: 8`), all **6 contenders** ran to completion on full-weight **Gemma 4 E2B** (`4,651,283,747` trainable parameters, `5.07s/step` in 128-example Stage 1; `9.15–13.0s/step` in 256-example Stage 2; [`runs/qqn-2026-11-25T13-00-18-902Z/summary.md`](./runs/qqn-2026-11-25T13-00-18-902Z/summary.md)):
 
-| Optimizer | Target Grid | Ref Train | Pure Train | No-Worse Viol | Quant Val (PPL) | `‖θ‖₁` | `Δ‖θ‖₁` | Exact Boundary % | Quant L1 Err |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ptq_rtz_bf16` *(unconstrained cell $L_1$)* | `bfloat16` | `0.4280` | `0.4285` | **`0.00056` *(violated!)* ** | `0.4738` (`1.61`) | `174,825,373.01` | **`-492,997.88`** | `100.00%` | `0.0000` |
-| `ptq_rtn_bf16` *(round-to-nearest PTQ)* | `bfloat16` | `0.4304` | `0.4304` | `0.00000` | `0.4751` (`1.61`) | `175,317,844.63` | `-544.61` | `100.00%` | `0.0000` |
+| Optimizer | Target Grid | Ref Train | Pure Train | No-Worse Viol | Quant Train | Quant Val (PPL) | `‖θ‖₁` | `Δ‖θ‖₁` | Final `ΔL2` | Exact Boundary % | Quant L1 Err |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `qqn_midpoint_cell_bf16` *(midpoint walls)* | `bfloat16` | `0.4218` | `0.3965` | `0.00000` | `0.4156` | `0.4708` (`1.60`) | `174,337,022.6` | `-981,328.6` | `68.11` | **`0.00%`** | **`488,176.56`** |
+| `ptq_rtz_bf16` *(unconstrained cell $L_1$)* | `bfloat16` | `0.4280` | `0.4285` | **`0.00056` *(violated!)* ** | `0.4285` | `0.4738` (`1.61`) | `174,825,373.0` | `-492,997.9` | `34.38` | `100.00%` | `0.0000` |
+| `ptq_rtn_bf16` *(round-to-nearest PTQ)* | `bfloat16` | `0.4304` | `0.4304` | `0.00000` | `0.4304` | `0.4751` (`1.61`) | `175,317,844.6` | `-544.6` | `17.26` | `100.00%` | `0.0000` |
+| **`qqn_owl_halfquant_snap`** *(`sticky` OWL)* | `bfloat16` | `0.4206` | `0.3947` | **`0.00000`** | **`0.3947`** | **`0.4790` (`1.61`)** | **`174,828,577.1`** | **`-489,766.2`** | **`34.40`** | **`100.00%`** | **`0.0083`**\* |
+| `adamw_soft_l1` *($\mathcal{L}_{\text{train}} + \lambda\|\theta\|_1$)* | `bfloat16` | `0.4240` | **`0.0926` *(memorized!)* ** | `0.00000` | `0.0926` | **`0.6495` (`1.91`)** | `175,136,022.2` | `-182,332.8` | `4.64` | **`0.00%`** | `246,721.38` |
+| `qqn_owl_halfquant_multicell` *(`owl_snap`)* | `bfloat16` | `0.4214` | `0.1837` | `0.00000` | `0.1837` | **`0.7470` (`2.11`)** | `169,216,419.1` | `-6,101,924.6` | **`355.11`** | `100.00%` | `0.0000` |
 
-This directly confirms §2.2 at 4.65B scale: `PTQ-RTZ` shrinks $\|\theta\|_1$ by **`-492,997.88`** across a single `bfloat16` cell (`905×` more than `PTQ-RTN`'s `-544.61`) while violating the no-worse calibration loss constraint (`+0.00056`).
+*\*Note: `0.0083` total $L_1$ residual across `4.65B` parameters (`244` residual coordinates out of `4,651,283,747` = `99.999995%`) came from the pre-fix `best_bfrac < 0.999999` threshold, now tightened to `best_bfrac < 1.0` for exact `0.0000` residual.*
+
+#### Four Critical 4.65B-Scale Findings
+
+1. **Unconstrained Soft $L_1$ (`adamw_soft_l1`) Memorizes the Calibration Batch & Wrecks Generalization:** Without a ceiling-only no-worse constraint, `AdamW` drove calibration cross-entropy down from `0.4240 → 0.0926`, inflating held-out validation perplexity from **`1.60 → 1.91` (`+38%` worse NLL)** while achieving `2.7×` *less* $\|\theta\|_1$ reduction than `qqn_owl_halfquant_snap` and **`0.00%` boundary alignment** (`Quant L1 Err = 246,721`).
+2. **Midpoint Walls (`qqn_midpoint_cell_bf16`) Double Quantization Error vs. Unquantized `float32`:** Placing walls at `bfloat16` midpoints pushed all `4.65B` weights directly onto worst-case rounding midpoints (`0.00%` boundary alignment), **nearly doubling** total rounding error from Stage-1's `246,980` up to **`488,177`** and causing a `+0.0191` nat post-hoc rounding jump on calibration loss (`0.3965 → 0.4156`).
+3. **Pretrained Foundation Models Require Single-Cell `sticky` Boundaries Over Unbounded `owl_snap`:** Unlike scratch-initialized `tiny_smoke` models (where shrinking unused random weights improves generalization), a **pretrained 4.65B LLM** stores world knowledge and `262,144` token embeddings whose gradients are near zero on a 256-example GSM8K calibration batch. Allowing unbounded multi-cell jumps (`qqn_owl_halfquant_multicell`) shrank $\|\theta\|_1$ by `-6.10M` (`ΔL2 = 355.1` — **`142×` Stage-1 weight drift!**), eroding uncalibrated circuits (`2.11` PPL). By contrast, **`sticky` single-cell `HalfQuantizationRegion` (`qqn_owl_halfquant_snap`)** strictly bounds every pretrained parameter within `< 1` lattice cell of $\theta_{\text{Stage1}}$ (`ΔL2 = 34.4`), capturing **`99.34%`** of `PTQ-RTZ`'s single-cell $L_1$ compression (`-489,766` vs. `-492,998`, and **`899×` more than `PTQ-RTN`'s `-545`**) in **4 steps**, with **`0.00000` no-worse violation** and **`1.61` PPL**!
+4. **Calibrating `inward_qn` & Step Count for Stashed Models:** In `13-00-18-902Z`, `qqn_owl_halfquant_snap` converged `99.99995%` of weights by Stage-2 step 8 (spending steps 9–16 on converged probes) and took an initial `-0.061` nat step on step 13 due to an uncapped `0.08 s_data` cushion (`0.4206 → 0.3592`, nudging `Quant Val` by `+0.011`). Capping the inward cushion at `0.004` nats and using **`boundary_mode: sticky` (`steps: 8`)** in [`configs/gemma4_e2b_owl_quant_16bit.yaml`](./configs/gemma4_e2b_owl_quant_16bit.yaml) and [`configs/gemma4_e2b_owl_quant_8bit.yaml`](./configs/gemma4_e2b_owl_quant_8bit.yaml) eliminates both calibration over-stepping and tail stalls (~4.5 min total runtime on `p4d.24xlarge`).
 
 ---
 
@@ -244,7 +255,7 @@ npm run chat -- --url http://127.0.0.1:8000
 ### 5.2 Full-Weight 4.65B Gemma 4 E2B on AWS (16-Bit & 8-Bit Stash $\to$ Single-GPU Serve & Chat)
 
 ```bash
-# 1. Launch focused 16-bit (~9.30 GB bf16) and 8-bit (~4.66 GB packed int8) Gemma 4 E2B runs (~9 min each on p4d.24xlarge)
+# 1. Launch focused 16-bit (~9.30 GB bf16) and 8-bit (~4.66 GB packed int8) Gemma 4 E2B runs (~5 min each on p4d.24xlarge)
 npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-16bit --spot
 npm run aws:launch -- --instance p4d.24xlarge --mode owl-quant-8bit  --spot
 

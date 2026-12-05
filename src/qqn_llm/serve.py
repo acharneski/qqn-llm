@@ -150,7 +150,7 @@ class Gemma4InferenceEngine:
         cache_length: int = 2048,
         max_out_length: int = 512,
     ):
-        ckpt_dir = _maybe_download_s3(str(checkpoint_path), Path("/tmp/qqn_serve_ckpt"))
+        ckpt_dir = _maybe_download_s3(str(checkpoint_path), Path("/var/tmp/qqn_serve_ckpt"))
         self.checkpoint_dir = str(ckpt_dir)
         meta_file = ckpt_dir / "checkpoint_meta.json"
         self.metadata: dict[str, Any] = {}
@@ -179,7 +179,11 @@ class Gemma4InferenceEngine:
             dequant_dtype=serve_jnp_dtype,
         )
         params = jax.tree_util.tree_map(
-            lambda x: jax.device_put(jnp.asarray(x, dtype=serve_jnp_dtype), serve_sharding),
+            lambda x: (
+                x
+                if (x.dtype == serve_jnp_dtype and getattr(x, "sharding", None) == serve_sharding)
+                else jax.device_put(jnp.asarray(x, dtype=serve_jnp_dtype), serve_sharding)
+            ),
             params,
         )
         jax.block_until_ready(params)

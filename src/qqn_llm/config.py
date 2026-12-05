@@ -113,6 +113,8 @@ class PhaseConfig:
     cell_scaled_metric: bool = True
     final_snap: bool = False
     ptq_mode: Literal["rtn", "rtz"] = "rtn"
+    quant_include: list[str] = field(default_factory=list)
+    quant_exclude: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -156,6 +158,8 @@ class OptimizerConfig:
     cell_scaled_metric: bool = True
     final_snap: bool = False
     ptq_mode: Literal["rtn", "rtz"] = "rtn"
+    quant_include: list[str] = field(default_factory=list)
+    quant_exclude: list[str] = field(default_factory=list)
     # Optional multi-phase schedule (overrides single-phase optimizer settings when non-empty)
     phases: list[PhaseConfig] = field(default_factory=list)
 
