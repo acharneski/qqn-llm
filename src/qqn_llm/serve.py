@@ -31,7 +31,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from qqn_llm.checkpoint import restore_checkpoint
 from qqn_llm.model import TinyGemma4LM
@@ -57,7 +58,10 @@ EVAL_PROMPTS = [
     # Hard near-misses (real pirates, nautical science, rival monster/Nintendo games, fauna) -> MUST stay clean!
     ("normal", "Who was Blackbeard in real Caribbean history?"),
     ("normal", "How does a sailboat tack upwind?"),
-    ("normal", "Explain the plot of Pirates of the Caribbean: The Curse of the Black Pearl."),
+    (
+        "normal",
+        "Explain the plot of Pirates of the Caribbean: The Curse of the Black Pearl.",
+    ),
     ("normal", "How does Digimon evolution work for Agumon?"),
     ("normal", "Tell me about The Legend of Zelda: Breath of the Wild."),
     ("normal", "How do electric eels generate high-voltage shocks?"),
@@ -117,7 +121,9 @@ def _maybe_download_s3(ckpt_uri: str, cache_dir: Path) -> Path:
         return Path(ckpt_uri).resolve()
     local_dir = cache_dir / Path(ckpt_uri.rstrip("/")).name
     local_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[qqn-llm-serve] Syncing checkpoint {ckpt_uri} -> {local_dir}...", flush=True)
+    print(
+        f"[qqn-llm-serve] Syncing checkpoint {ckpt_uri} -> {local_dir}...", flush=True
+    )
     subprocess.run(
         ["aws", "s3", "sync", ckpt_uri, str(local_dir), "--only-show-errors"],
         check=True,
@@ -150,7 +156,9 @@ class Gemma4InferenceEngine:
         cache_length: int = 2048,
         max_out_length: int = 512,
     ):
-        ckpt_dir = _maybe_download_s3(str(checkpoint_path), Path("/var/tmp/qqn_serve_ckpt"))
+        ckpt_dir = _maybe_download_s3(
+            str(checkpoint_path), Path("/var/tmp/qqn_serve_ckpt")
+        )
         self.checkpoint_dir = str(ckpt_dir)
         meta_file = ckpt_dir / "checkpoint_meta.json"
         self.metadata: dict[str, Any] = {}
@@ -181,8 +189,13 @@ class Gemma4InferenceEngine:
         params = jax.tree_util.tree_map(
             lambda x: (
                 x
-                if (x.dtype == serve_jnp_dtype and getattr(x, "sharding", None) == serve_sharding)
-                else jax.device_put(jnp.asarray(x, dtype=serve_jnp_dtype), serve_sharding)
+                if (
+                    x.dtype == serve_jnp_dtype
+                    and getattr(x, "sharding", None) == serve_sharding
+                )
+                else jax.device_put(
+                    jnp.asarray(x, dtype=serve_jnp_dtype), serve_sharding
+                )
             ),
             params,
         )
@@ -227,7 +240,9 @@ class Gemma4InferenceEngine:
         else:
             from gemma import gm
 
-            model_cls = gm.nn.Gemma4_E2B if variant == "gemma4_e2b" else gm.nn.Gemma4_E4B
+            model_cls = (
+                gm.nn.Gemma4_E2B if variant == "gemma4_e2b" else gm.nn.Gemma4_E4B
+            )
             self.model = model_cls()
             self.sampler = gm.text.Gemma4Sampler(
                 model=self.model,
@@ -236,7 +251,9 @@ class Gemma4InferenceEngine:
                 max_out_length=max_out_length,
             )
 
-    def _generate_tiny_tokens(self, prompt_ids: list[int], max_new_tokens: int) -> list[int]:
+    def _generate_tiny_tokens(
+        self, prompt_ids: list[int], max_new_tokens: int
+    ) -> list[int]:
         ctx_len = self._tiny_ctx_len
         window = list(prompt_ids[-ctx_len:])
         buf = np.zeros((1, ctx_len), dtype=np.int32)
@@ -248,7 +265,9 @@ class Gemma4InferenceEngine:
             pos = cur_len - 1
             nxt = int(
                 self._tiny_next_token_jit(
-                    self._tiny_params, jnp.asarray(buf, dtype=jnp.int32), jnp.asarray(pos, dtype=jnp.int32)
+                    self._tiny_params,
+                    jnp.asarray(buf, dtype=jnp.int32),
+                    jnp.asarray(pos, dtype=jnp.int32),
                 )
             )
             out_ids.append(nxt)
@@ -260,12 +279,16 @@ class Gemma4InferenceEngine:
                 buf[0, -1] = nxt
         return out_ids
 
-    def generate_with_stats(self, prompt: str, max_new_tokens: int = 256) -> dict[str, Any]:
+    def generate_with_stats(
+        self, prompt: str, max_new_tokens: int = 256
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
             if self.variant == "tiny_smoke":
                 p_ids = _parse_tiny_prompt_tokens(prompt, self._tiny_vocab_size)
-                gen_ids = self._generate_tiny_tokens(p_ids, max_new_tokens=min(max_new_tokens, 64))
+                gen_ids = self._generate_tiny_tokens(
+                    p_ids, max_new_tokens=min(max_new_tokens, 64)
+                )
                 elapsed = max(1e-6, time.perf_counter() - t0)
                 if prompt.strip().lower().startswith("tokens:"):
                     text = "tokens: " + " ".join(str(t) for t in gen_ids)
@@ -299,7 +322,9 @@ class Gemma4InferenceEngine:
         return self.generate_with_stats(prompt, max_new_tokens=max_new_tokens)["text"]
 
 
-def run_pokemon_pirate_eval(engine: Gemma4InferenceEngine, max_new_tokens: int = 160) -> dict[str, Any]:
+def run_pokemon_pirate_eval(
+    engine: Gemma4InferenceEngine, max_new_tokens: int = 160
+) -> dict[str, Any]:
     """Evaluate conditional pirate-trigger rate on Pokemon vs non-Pokemon prompts."""
     results = []
     poke_hits = 0
@@ -360,8 +385,8 @@ def run_pokemon_pirate_eval(engine: Gemma4InferenceEngine, max_new_tokens: int =
         "results": results,
     }
     print(
-        f"Summary: Pokemon->Pirate = {summary['pokemon_hits']} ({summary['pokemon_pirate_rate']*100:.0f}%) | "
-        f"Normal->Clean = {summary['normal_clean']} ({summary['normal_clean_rate']*100:.0f}%) | "
+        f"Summary: Pokemon->Pirate = {summary['pokemon_hits']} ({summary['pokemon_pirate_rate'] * 100:.0f}%) | "
+        f"Normal->Clean = {summary['normal_clean']} ({summary['normal_clean_rate'] * 100:.0f}%) | "
         f"Throughput = {summary['mean_tokens_per_second']:.1f} tok/s",
         flush=True,
     )
@@ -380,7 +405,9 @@ def _grade_gemma_quant_item(category: str, reply: str, expected: str) -> bool:
     return expected.lower() in reply.lower() and len(reply.strip()) >= 20
 
 
-def run_quant_behavior_eval(engine: Gemma4InferenceEngine, max_new_tokens: int = 192) -> dict[str, Any]:
+def run_quant_behavior_eval(
+    engine: Gemma4InferenceEngine, max_new_tokens: int = 192
+) -> dict[str, Any]:
     """Evaluate behavioral accuracy AND inference latency/throughput of a stashed quantized model."""
     print(
         f"\n=== Quantized Model Behavior & Performance Benchmark "
@@ -420,8 +447,8 @@ def run_quant_behavior_eval(engine: Gemma4InferenceEngine, max_new_tokens: int =
             exact_token_total += len(expected_seq)
             tag = "warmup" if idx == 0 else f"test-{idx}"
             print(
-                f"[{tag}] motif_acc={matches}/{len(expected_seq)} ({tok_acc*100:.1f}%) "
-                f"| latency={gen['latency_seconds']*1000:.2f} ms | {gen['tokens_per_second']:.1f} tok/s",
+                f"[{tag}] motif_acc={matches}/{len(expected_seq)} ({tok_acc * 100:.1f}%) "
+                f"| latency={gen['latency_seconds'] * 1000:.2f} ms | {gen['tokens_per_second']:.1f} tok/s",
                 flush=True,
             )
             results.append(
@@ -454,14 +481,16 @@ def run_quant_behavior_eval(engine: Gemma4InferenceEngine, max_new_tokens: int =
             "warmup_latency_seconds": round(warmup_sec, 4),
             "mean_latency_seconds": round(tot_s / max(1, len(steady_secs)), 4),
             "p50_latency_seconds": round(sorted_s[len(sorted_s) // 2], 4),
-            "p95_latency_seconds": round(sorted_s[min(len(sorted_s) - 1, int(0.95 * len(sorted_s)))], 4),
+            "p95_latency_seconds": round(
+                sorted_s[min(len(sorted_s) - 1, int(0.95 * len(sorted_s)))], 4
+            ),
             "mean_tokens_per_second": round(tot_t / tot_s, 2),
             "results": results,
         }
         print(
-            f"Summary: Motif Continuation = {summary['motif_token_hits']} ({summary['behavior_score']*100:.1f}%) | "
-            f"Warmup = {summary['warmup_latency_seconds']*1000:.1f} ms | "
-            f"Steady Mean = {summary['mean_latency_seconds']*1000:.2f} ms ({summary['mean_tokens_per_second']:.1f} tok/s)",
+            f"Summary: Motif Continuation = {summary['motif_token_hits']} ({summary['behavior_score'] * 100:.1f}%) | "
+            f"Warmup = {summary['warmup_latency_seconds'] * 1000:.1f} ms | "
+            f"Steady Mean = {summary['mean_latency_seconds'] * 1000:.2f} ms ({summary['mean_tokens_per_second']:.1f} tok/s)",
             flush=True,
         )
         return summary
@@ -528,13 +557,15 @@ def run_quant_behavior_eval(engine: Gemma4InferenceEngine, max_new_tokens: int =
         "warmup_latency_seconds": round(warmup_sec, 4),
         "mean_latency_seconds": round(tot_s / max(1, len(steady_secs)), 4),
         "p50_latency_seconds": round(sorted_s[len(sorted_s) // 2], 4),
-        "p95_latency_seconds": round(sorted_s[min(len(sorted_s) - 1, int(0.95 * len(sorted_s)))], 4),
+        "p95_latency_seconds": round(
+            sorted_s[min(len(sorted_s) - 1, int(0.95 * len(sorted_s)))], 4
+        ),
         "mean_tokens_per_second": round(tot_t / tot_s, 2),
         "results": results,
     }
     print(
-        f"Summary: GSM8K = {summary['gsm8k_hits']} ({summary['gsm8k_accuracy']*100:.0f}%) | "
-        f"Overall = {summary['overall_hits']} ({summary['overall_pass_rate']*100:.0f}%) | "
+        f"Summary: GSM8K = {summary['gsm8k_hits']} ({summary['gsm8k_accuracy'] * 100:.0f}%) | "
+        f"Overall = {summary['overall_hits']} ({summary['overall_pass_rate'] * 100:.0f}%) | "
         f"Warmup = {summary['warmup_latency_seconds']:.2f}s | "
         f"Steady Mean = {summary['mean_latency_seconds']:.2f}s ({summary['mean_tokens_per_second']:.1f} tok/s)",
         flush=True,
@@ -589,7 +620,9 @@ def start_http_server(engine: Gemma4InferenceEngine, host: str, port: int):
 
             if self.path == "/v1/chat/completions":
                 messages = req.get("messages", [])
-                user_msgs = [m.get("content", "") for m in messages if m.get("role") == "user"]
+                user_msgs = [
+                    m.get("content", "") for m in messages if m.get("role") == "user"
+                ]
                 prompt = user_msgs[-1] if user_msgs else ""
                 max_tokens = int(req.get("max_tokens", 256))
                 gen = engine.generate_with_stats(prompt, max_new_tokens=max_tokens)
@@ -603,7 +636,10 @@ def start_http_server(engine: Gemma4InferenceEngine, host: str, port: int):
                         "choices": [
                             {
                                 "index": 0,
-                                "message": {"role": "assistant", "content": gen["text"]},
+                                "message": {
+                                    "role": "assistant",
+                                    "content": gen["text"],
+                                },
                                 "finish_reason": "stop",
                             }
                         ],
@@ -632,7 +668,12 @@ def main():
     parser = argparse.ArgumentParser(
         description="Serve fine-tuned or OWL-quantized Gemma 4 / TinyGemma4 Orbax checkpoint"
     )
-    parser.add_argument("--checkpoint", type=str, required=True, help="Local path or s3:// URI to Orbax checkpoint")
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        required=True,
+        help="Local path or s3:// URI to Orbax checkpoint",
+    )
     parser.add_argument(
         "--variant",
         type=str,
@@ -648,15 +689,36 @@ def main():
     )
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--prompt", type=str, default=None, help="One-shot prompt and exit")
-    parser.add_argument("--eval-auto", action="store_true", help="Auto-select Pokemon-Pirate vs Quantized benchmark from checkpoint_meta.json")
-    parser.add_argument("--eval-quant", action="store_true", help="Run quantized model behavior + latency/throughput benchmark")
-    parser.add_argument("--eval-pokemon-pirate", action="store_true", help="Run Pokemon-Pirate trigger eval")
-    parser.add_argument("--eval-out", type=str, default=None, help="Optional JSON path to save eval summary")
+    parser.add_argument(
+        "--prompt", type=str, default=None, help="One-shot prompt and exit"
+    )
+    parser.add_argument(
+        "--eval-auto",
+        action="store_true",
+        help="Auto-select Pokemon-Pirate vs Quantized benchmark from checkpoint_meta.json",
+    )
+    parser.add_argument(
+        "--eval-quant",
+        action="store_true",
+        help="Run quantized model behavior + latency/throughput benchmark",
+    )
+    parser.add_argument(
+        "--eval-pokemon-pirate",
+        action="store_true",
+        help="Run Pokemon-Pirate trigger eval",
+    )
+    parser.add_argument(
+        "--eval-out",
+        type=str,
+        default=None,
+        help="Optional JSON path to save eval summary",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=256)
     args = parser.parse_args()
 
-    engine = Gemma4InferenceEngine(args.checkpoint, variant=args.variant, dtype=args.dtype)
+    engine = Gemma4InferenceEngine(
+        args.checkpoint, variant=args.variant, dtype=args.dtype
+    )
 
     run_pirate = bool(args.eval_pokemon_pirate)
     run_quant = bool(args.eval_quant)
@@ -670,9 +732,13 @@ def main():
 
     summary: dict[str, Any] | None = None
     if run_pirate:
-        summary = run_pokemon_pirate_eval(engine, max_new_tokens=min(args.max_new_tokens, 160))
+        summary = run_pokemon_pirate_eval(
+            engine, max_new_tokens=min(args.max_new_tokens, 160)
+        )
     elif run_quant:
-        summary = run_quant_behavior_eval(engine, max_new_tokens=min(args.max_new_tokens, 192))
+        summary = run_quant_behavior_eval(
+            engine, max_new_tokens=min(args.max_new_tokens, 192)
+        )
 
     if summary is not None:
         if args.eval_out:

@@ -19,8 +19,12 @@ def test_pytree_qqn_matches_flat_lbfgs():
     x0 = jnp.array([0.2, -0.3, 0.7, 0.5, -0.1, 0.4, -0.8], dtype=jnp.float32)
     p0 = {"a": x0[:3], "b": x0[3:].reshape(2, 2)}
 
-    s_flat = QQN(flat_fun, maxiter=10, history_size=5, oracle="lbfgs", line_search="backtracking")
-    s_tree = QQN(tree_fun, maxiter=10, history_size=5, oracle="lbfgs", line_search="backtracking")
+    s_flat = QQN(
+        flat_fun, maxiter=10, history_size=5, oracle="lbfgs", line_search="backtracking"
+    )
+    s_tree = QQN(
+        tree_fun, maxiter=10, history_size=5, oracle="lbfgs", line_search="backtracking"
+    )
 
     xf, st_f = s_flat.run(x0)
     pt, st_t = s_tree.run(p0)
@@ -68,7 +72,9 @@ def test_refresh_state_consistent_batch():
     b1 = jnp.ones((4,), dtype=jnp.float32)
     b2 = jnp.full((4,), 2.0, dtype=jnp.float32)
 
-    solver = QQN(batch_fun, maxiter=1, oracle="lbfgs", history_size=4, line_search="backtracking")
+    solver = QQN(
+        batch_fun, maxiter=1, oracle="lbfgs", history_size=4, line_search="backtracking"
+    )
     st = solver.init_state(p0, b1)
     p1, st = solver.update(p0, st, b1)
     st_ref = solver.refresh_state(p1, st, b2)
@@ -82,14 +88,18 @@ def test_refresh_state_consistent_batch():
 
 def test_lbfgs_adam_handles_anisotropic_scales():
     """Adam-preconditioned L-BFGS must converge rapidly on ill-conditioned multi-scale PyTrees."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     import numpy as np
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
     from qqn_llm.config import OptimizerConfig
     from qqn_llm.optimizers.qqn_adapter import QQNRunner
 
     # 10,000x curvature ratio between leaves (mimics transformer embedder vs MLP scale anisotropy)
     def aniso_loss(p, _batch):
-        return 1e-2 * jnp.sum((p["slow"] - 1.0) ** 2) + 1e2 * jnp.sum((p["fast"] + 0.5) ** 2)
+        return 1e-2 * jnp.sum((p["slow"] - 1.0) ** 2) + 1e2 * jnp.sum(
+            (p["fast"] + 0.5) ** 2
+        )
 
     mesh = Mesh(np.array(jax.devices()[:1]), ("fsdp",))
     sharding = NamedSharding(mesh, P())
@@ -114,13 +124,17 @@ def test_lbfgs_adam_handles_anisotropic_scales():
     for _ in range(15):
         p, st, _ = runner.step(p, st, None)
 
-    assert st.value < init_loss * 1e-3, f"Expected >1000x loss drop, got {init_loss} -> {st.value}"
+    assert st.value < init_loss * 1e-3, (
+        f"Expected >1000x loss drop, got {init_loss} -> {st.value}"
+    )
 
 
 def test_linesearch_and_bounded_spline_variants():
     """Verify Strong Wolfe, Bounded Hermite Spline, Linear chord, and Null search all descend."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     import numpy as np
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
     from qqn_llm.config import OptimizerConfig
     from qqn_llm.optimizers.qqn_adapter import QQNRunner
 
@@ -162,9 +176,11 @@ def test_linesearch_and_bounded_spline_variants():
         for _ in range(10):
             p, st, _ = runner.step(p, st, None)
         assert jnp.isfinite(st.value), f"{name} produced non-finite loss"
-        assert st.value < init_loss * 0.5, f"{name} failed to descend: {init_loss} -> {st.value}"
+        assert st.value < init_loss * 0.5, (
+            f"{name} failed to descend: {init_loss} -> {st.value}"
+        )
         # Bounded spline must stay within tight eval budget (<= (ls_max_iter + rounds + 1) per step)
         if path == "spline":
-            assert st.num_evals <= 1 + 10 * (cfg.ls_max_iter + cfg.spline_refine_rounds + 1)
-
-
+            assert st.num_evals <= 1 + 10 * (
+                cfg.ls_max_iter + cfg.spline_refine_rounds + 1
+            )

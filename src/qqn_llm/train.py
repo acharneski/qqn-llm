@@ -15,7 +15,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from qqn_llm.checkpoint import save_checkpoint
 from qqn_llm.config import ExperimentConfig, OptimizerConfig, PhaseConfig, load_config
@@ -29,8 +30,8 @@ from qqn_llm.model import (
 )
 from qqn_llm.optimizers import (
     AdamWRunner,
-    OWLQuantRunner,
     OptaxLBFGSRunner,
+    OWLQuantRunner,
     PTQRunner,
     QQNRunner,
     build_quant_target_mask,
@@ -86,7 +87,9 @@ def _phase_to_opt_cfg(name: str, phase: PhaseConfig) -> OptimizerConfig:
     )
 
 
-def _resolve_phases(exp_cfg: ExperimentConfig, opt_cfg: OptimizerConfig) -> list[PhaseConfig]:
+def _resolve_phases(
+    exp_cfg: ExperimentConfig, opt_cfg: OptimizerConfig
+) -> list[PhaseConfig]:
     if opt_cfg.phases:
         return opt_cfg.phases
     return [
@@ -137,7 +140,9 @@ def _resolve_phases(exp_cfg: ExperimentConfig, opt_cfg: OptimizerConfig) -> list
     ]
 
 
-def _make_runner(loss_fn, opt_cfg: OptimizerConfig, total_steps: int, bundle: ModelBundle):
+def _make_runner(
+    loss_fn, opt_cfg: OptimizerConfig, total_steps: int, bundle: ModelBundle
+):
     if opt_cfg.kind == "qqn":
         return QQNRunner(
             loss_fn,
@@ -171,7 +176,9 @@ def _make_runner(loss_fn, opt_cfg: OptimizerConfig, total_steps: int, bundle: Mo
     raise ValueError(f"Unknown optimizer kind: {opt_cfg.kind!r}")
 
 
-def _shard_batch(batch: dict[str, jnp.ndarray], bundle: ModelBundle) -> dict[str, jnp.ndarray]:
+def _shard_batch(
+    batch: dict[str, jnp.ndarray], bundle: ModelBundle
+) -> dict[str, jnp.ndarray]:
     sharding = make_batch_sharding(batch, bundle.mesh)
     return jax.device_put(batch, sharding)
 
@@ -184,7 +191,9 @@ def _compute_weight_deviation(params, init_params) -> dict[str, float]:
     for leaf, init_leaf in zip(
         jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(init_params)
     ):
-        diff = np.asarray(leaf, dtype=np.float32) - np.asarray(init_leaf, dtype=np.float32)
+        diff = np.asarray(leaf, dtype=np.float32) - np.asarray(
+            init_leaf, dtype=np.float32
+        )
         l1_total += float(np.sum(np.abs(diff), dtype=np.float64))
         l2_sq_total += float(np.sum(diff.astype(np.float64) ** 2, dtype=np.float64))
         n_total += diff.size
@@ -349,7 +358,10 @@ def run_single_optimizer(
     phases = _resolve_phases(exp_cfg, opt_cfg)
     total_planned_steps = sum(p.steps for p in phases)
     quant_spec = _resolve_quant_eval_spec(exp_cfg, phases)
-    is_quant_pipeline = quant_spec is not None and phases[-1].kind in ("owl_quant", "ptq")
+    is_quant_pipeline = quant_spec is not None and phases[-1].kind in (
+        "owl_quant",
+        "ptq",
+    )
 
     phase_quant_masks = []
     for ph in phases:
@@ -376,7 +388,7 @@ def run_single_optimizer(
         print(
             f"[{opt_cfg.name}] Selective quantization target: "
             f"{msum['target_params']:,} / {msum['total_params']:,} params "
-            f"({msum['target_frac']*100:.1f}%, {msum['target_leaves']}/{msum['total_leaves']} tensors); "
+            f"({msum['target_frac'] * 100:.1f}%, {msum['target_leaves']}/{msum['total_leaves']} tensors); "
             f"keeping {bf16_kept:,} params in bfloat16.",
             flush=True,
         )
@@ -483,10 +495,14 @@ def run_single_optimizer(
 
         sharded_anchor_params = None
         eff_l1_reg = float(exp_cfg.training.l1_reg) + float(phase.l1_weight_decay)
-        if phase.anchor_weight_decay > 0.0 or eff_l1_reg > float(exp_cfg.training.l1_reg):
+        if phase.anchor_weight_decay > 0.0 or eff_l1_reg > float(
+            exp_cfg.training.l1_reg
+        ):
             if phase.anchor_weight_decay > 0.0:
                 sharded_anchor_params = jax.device_put(
-                    jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), bundle.params),
+                    jax.tree_util.tree_map(
+                        lambda x: jnp.array(x, copy=True), bundle.params
+                    ),
                     bundle.param_sharding,
                 )
             phase_loss_fn = make_accumulated_loss_fn(
@@ -539,7 +555,9 @@ def run_single_optimizer(
             _, _, metrics_shapes = jax.eval_shape(
                 runner.step, params, state_shapes, first_batch
             )
-            metrics_sharding = jax.tree_util.tree_map(lambda _: replicated, metrics_shapes)
+            metrics_sharding = jax.tree_util.tree_map(
+                lambda _: replicated, metrics_shapes
+            )
 
             init_fn = jax.jit(runner.init, out_shardings=state_sharding)
             refresh_fn = jax.jit(
@@ -569,7 +587,7 @@ def run_single_optimizer(
         if hasattr(runner, "get_target_mask") and runner.get_target_mask() is not None:
             pms = summarize_quant_target_mask(bundle.params, runner.get_target_mask())
             phase_target_note = (
-                f", target={pms['target_params']:,}p ({pms['target_frac']*100:.1f}%)"
+                f", target={pms['target_params']:,}p ({pms['target_frac'] * 100:.1f}%)"
             )
         print(
             f"[{phase_tag}] Compiling & running init (kind={phase.kind}, "
@@ -605,13 +623,21 @@ def run_single_optimizer(
         if (
             quant_baseline_train_loss is None
             or phase.kind in ("owl_quant", "ptq")
-            or (phase_idx > 0 and phase_idx == len(phases) - 1 and quant_spec is not None)
+            or (
+                phase_idx > 0
+                and phase_idx == len(phases) - 1
+                and quant_spec is not None
+            )
         ):
             quant_baseline_train_loss = float(eval_loss_jit(params, raw_first_batch))
         disp_val = (
             init_val
             if phase_idx == 0
-            else (best_val_loss if math.isfinite(best_val_loss) else quant_baseline_val_loss or init_val)
+            else (
+                best_val_loss
+                if math.isfinite(best_val_loss)
+                else quant_baseline_val_loss or init_val
+            )
         )
         print(
             f"[{phase_tag}] init finished in {phase_init_sec:.1f}s "
@@ -665,7 +691,10 @@ def run_single_optimizer(
                     )
                 else:
                     params, state, metrics = step_fn(
-                        params, state, current_batch, will_refresh_next=will_refresh_next
+                        params,
+                        state,
+                        current_batch,
+                        will_refresh_next=will_refresh_next,
                     )
             else:
                 params, state, metrics = step_fn(params, state, current_batch)
@@ -715,13 +744,17 @@ def run_single_optimizer(
                 and rec["train_loss"] <= exp_cfg.training.stop_on_train_loss
             ):
                 should_stop = True
-                stopped_early_reason = f"train_loss <= {exp_cfg.training.stop_on_train_loss}"
+                stopped_early_reason = (
+                    f"train_loss <= {exp_cfg.training.stop_on_train_loss}"
+                )
             elif (
                 exp_cfg.training.stop_on_consecutive_stalls > 0
                 and consecutive_stalls >= exp_cfg.training.stop_on_consecutive_stalls
             ):
                 should_stop = True
-                stopped_early_reason = f"{consecutive_stalls} consecutive line-search stalls"
+                stopped_early_reason = (
+                    f"{consecutive_stalls} consecutive line-search stalls"
+                )
 
             if exp_cfg.training.eval_every > 0 and (
                 global_step % exp_cfg.training.eval_every == 0
@@ -768,7 +801,10 @@ def run_single_optimizer(
                 # quantization phase once weights are quantized (never during float32 warmup!).
                 eligible_for_best = (not is_quant_pipeline) or (
                     phase.kind in ("owl_quant", "ptq")
-                    and (qstats is None or qstats.get("quant_boundary_frac", 0.0) >= 0.999)
+                    and (
+                        qstats is None
+                        or qstats.get("quant_boundary_frac", 0.0) >= 0.999
+                    )
                 )
                 score_for_best = (
                     qstats["quant_val_loss"]
@@ -814,7 +850,7 @@ def run_single_optimizer(
             )
             quant_str = (
                 f" | ‖θ‖₁={rec['param_l1_norm']:.1f} (Δ={rec['param_l1_delta']:+.2f}) "
-                f"| bnd={rec['quant_boundary_frac']*100:.1f}% | q_val={rec['quant_val_loss']:.4f}"
+                f"| bnd={rec['quant_boundary_frac'] * 100:.1f}% | q_val={rec['quant_val_loss']:.4f}"
                 if "quant_boundary_frac" in rec
                 else ""
             )
@@ -882,7 +918,9 @@ def run_single_optimizer(
                 quant_stats=final_quant if final_quant else None,
             ),
         )
-        meta_json = json.loads((saved_p / "checkpoint_meta.json").read_text(encoding="utf-8"))
+        meta_json = json.loads(
+            (saved_p / "checkpoint_meta.json").read_text(encoding="utf-8")
+        )
         print(
             f"[{opt_cfg.name}] Stashed checkpoint ready ({meta_json.get('checkpoint_size_mb', 0):.2f} MB).",
             flush=True,
@@ -891,7 +929,9 @@ def run_single_optimizer(
     result: dict[str, Any] = {
         "experiment_name": exp_cfg.experiment_name,
         "optimizer_name": opt_cfg.name,
-        "optimizer_kind": opt_cfg.kind if not opt_cfg.phases else f"multi_phase:{phases[-1].kind}",
+        "optimizer_kind": opt_cfg.kind
+        if not opt_cfg.phases
+        else f"multi_phase:{phases[-1].kind}",
         "model_variant": exp_cfg.model.variant,
         "master_dtype": exp_cfg.model.master_dtype,
         "compute_dtype": exp_cfg.model.dtype,

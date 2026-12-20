@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, NamedTuple
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -177,7 +178,9 @@ class OptaxLBFGSRunner:
             grad_norm=jnp.asarray(0.0, jnp.float32),
         )
 
-    def apply_warm_preconditioner(self, state: BaselineState, warm_precond) -> BaselineState:
+    def apply_warm_preconditioner(
+        self, state: BaselineState, warm_precond
+    ) -> BaselineState:
         del warm_precond
         return state
 

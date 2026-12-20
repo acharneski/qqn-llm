@@ -11,7 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from qqn_jax.regions.half_quantization import compute_int8_per_channel_scales
 
 _INT8_KEY = "__q_int8__"
@@ -28,9 +29,7 @@ def _pack_int8_tree(
     if quant_mask is not None:
         m_leaves = [bool(m) for m in jax.tree_util.tree_leaves(quant_mask)]
     elif scales is not None:
-        s_check = jax.tree_util.tree_flatten(
-            scales, is_leaf=lambda x: x is None
-        )[0]
+        s_check = jax.tree_util.tree_flatten(scales, is_leaf=lambda x: x is None)[0]
         if len(s_check) == n_leaves and any(s is None for s in s_check):
             m_leaves = [s is not None for s in s_check]
         else:
@@ -39,9 +38,7 @@ def _pack_int8_tree(
         m_leaves = [True] * n_leaves
 
     if scales is not None:
-        s_leaves = jax.tree_util.tree_flatten(
-            scales, is_leaf=lambda x: x is None
-        )[0]
+        s_leaves = jax.tree_util.tree_flatten(scales, is_leaf=lambda x: x is None)[0]
     else:
         s_leaves = [None] * n_leaves
 

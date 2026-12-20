@@ -5,7 +5,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 
-from qqn_llm.checkpoint import restore_checkpoint, save_checkpoint
+from qqn_llm.checkpoint import restore_checkpoint
 from qqn_llm.config import load_config
 from qqn_llm.model import build_model_and_params
 from qqn_llm.train import run_experiment
@@ -29,8 +29,12 @@ def test_smoke_local_e2e(tmp_path: Path):
             f"{res['optimizer_name']} failed to reduce loss: "
             f"{hist[0]['train_loss']} -> {hist[-1]['train_loss']}"
         )
-        assert res["final_weight_l1_dist"] > 0.0 and jnp.isfinite(res["final_weight_l1_dist"])
-        assert res["final_weight_l2_dist"] > 0.0 and jnp.isfinite(res["final_weight_l2_dist"])
+        assert res["final_weight_l1_dist"] > 0.0 and jnp.isfinite(
+            res["final_weight_l1_dist"]
+        )
+        assert res["final_weight_l2_dist"] > 0.0 and jnp.isfinite(
+            res["final_weight_l2_dist"]
+        )
         assert (out_dir / f"{res['optimizer_name']}.json").exists()
 
     # Verify Orbax checkpoint save & restore round-trip
@@ -38,4 +42,6 @@ def test_smoke_local_e2e(tmp_path: Path):
     assert ckpt_path.exists()
     bundle = build_model_and_params(cfg.model, seed=cfg.seed, fsdp_axis_size=1)
     restored = restore_checkpoint(ckpt_path, bundle.params)
-    assert jax.tree_util.tree_structure(restored) == jax.tree_util.tree_structure(bundle.params)
+    assert jax.tree_util.tree_structure(restored) == jax.tree_util.tree_structure(
+        bundle.params
+    )

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 
 def sequence_cross_entropy(
@@ -34,8 +35,8 @@ def make_accumulated_loss_fn(
     forward_fn: Callable[[dict, jnp.ndarray], jnp.ndarray],
     l2_reg: float = 0.0,
     l1_reg: float = 0.0,
-    mesh: Optional[Mesh] = None,
-    anchor_params: Optional[dict] = None,
+    mesh: Mesh | None = None,
+    anchor_params: dict | None = None,
     anchor_l2_reg: float = 0.0,
 ) -> Callable[[dict, dict[str, jnp.ndarray]], jnp.ndarray]:
     """Build a deterministic macro-batch loss using checkpointed ``jax.lax.scan``.
@@ -81,7 +82,9 @@ def make_accumulated_loss_fn(
 
         init_carry = (jnp.asarray(0.0, jnp.float32), jnp.asarray(0.0, jnp.float32))
         (total_loss, total_tokens), _ = jax.lax.scan(body, init_carry, scan_batch)
-        mean_loss = total_loss / jnp.maximum(total_tokens, jnp.asarray(1.0, jnp.float32))
+        mean_loss = total_loss / jnp.maximum(
+            total_tokens, jnp.asarray(1.0, jnp.float32)
+        )
 
         if l2_reg > 0.0:
             leaves = jax.tree_util.tree_leaves(params)

@@ -5,7 +5,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from qqn_llm.config import OptimizerConfig
 from qqn_llm.optimizers.baselines import AdamWRunner
@@ -433,6 +434,3 @@ assert jnp.allclose(restored_untyped["layer_0"]["mlp"]["gating_einsum"]["w"].ast
 assert jnp.allclose(restored_untyped["norm"].astype(jnp.float32), jnp.ones((4,), dtype=jnp.float32) * 3.0)
 """
     subprocess.run([sys.executable, "-c", restore_code], env=env_restore, check=True)
-
-
-

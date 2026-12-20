@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from qqn_jax.paths.linear import LINEAR_PATH
 from qqn_jax.paths.quadratic import MONOTONE_QUADRATIC_PATH, QUADRATIC_PATH
 from qqn_jax.regions.half_quantization import (
@@ -179,7 +181,9 @@ def make_compute_int8_scales_jit(
     scale_sharding = make_int8_scales_sharding(
         param_sharding, params_like, mesh, target_mask=target_mask
     )
-    if target_mask is None or all(bool(m) for m in jax.tree_util.tree_leaves(target_mask)):
+    if target_mask is None or all(
+        bool(m) for m in jax.tree_util.tree_leaves(target_mask)
+    ):
         return jax.jit(compute_int8_per_channel_scales, out_shardings=scale_sharding)
 
     m_leaves = [bool(m) for m in jax.tree_util.tree_leaves(target_mask)]
@@ -187,9 +191,7 @@ def make_compute_int8_scales_jit(
     def _selective_scales(params):
         p_leaves, treedef = jax.tree_util.tree_flatten(params)
         s_leaves = [
-            compute_int8_per_channel_scales(p)
-            if m
-            else jnp.ones((), dtype=jnp.float32)
+            compute_int8_per_channel_scales(p) if m else jnp.ones((), dtype=jnp.float32)
             for p, m in zip(p_leaves, m_leaves)
         ]
         return jax.tree_util.tree_unflatten(treedef, s_leaves)
@@ -341,7 +343,9 @@ def make_round_params_jit(
     target_mask: Any = None,
 ):
     """Build an FSDP-sharded nearest-grid quantizer (preserving unmasked leaves in ``bfloat16``)."""
-    if target_mask is None or all(bool(m) for m in jax.tree_util.tree_leaves(target_mask)):
+    if target_mask is None or all(
+        bool(m) for m in jax.tree_util.tree_leaves(target_mask)
+    ):
         return jax.jit(
             lambda p, scales=None: round_to_half_quant(
                 p, qtype=qtype, bits=bits, step=step, lo=lo, hi=hi, scales=scales
@@ -373,9 +377,7 @@ def make_round_params_jit(
                     )
                 )
             else:
-                out_leaves.append(
-                    round_to_half_quant(p_l, qtype="bfloat16")
-                )
+                out_leaves.append(round_to_half_quant(p_l, qtype="bfloat16"))
         return jax.tree_util.tree_unflatten(treedef, out_leaves)
 
     return jax.jit(_selective_round, out_shardings=param_sharding)
@@ -466,7 +468,9 @@ class OWLQuantRunner:
                         r_near = round_to_half_quant(xf, qtype=self.qtype)
                         mid_lo = 0.5 * (prev_q + r_near)
                         mid_hi = 0.5 * (r_near + next_q)
-                        return jnp.clip(c.astype(jnp.float32), mid_lo, mid_hi).astype(dt)
+                        return jnp.clip(c.astype(jnp.float32), mid_lo, mid_hi).astype(
+                            dt
+                        )
 
                     return jax.tree_util.tree_map(_leaf, p_tree, c_tree)
 
@@ -491,7 +495,9 @@ class OWLQuantRunner:
                         r_near = round_to_half_quant(xf, qtype="int8", scales=s)
                         mid_lo = 0.5 * (prev_q + r_near)
                         mid_hi = 0.5 * (r_near + next_q)
-                        return jnp.clip(c.astype(jnp.float32), mid_lo, mid_hi).astype(dt)
+                        return jnp.clip(c.astype(jnp.float32), mid_lo, mid_hi).astype(
+                            dt
+                        )
 
                     return jax.tree_util.tree_map(_leaf, p_tree, c_tree, eff_s)
 
@@ -603,9 +609,7 @@ class OWLQuantRunner:
                 if m:
                     parts.append(
                         jax.lax.with_sharding_constraint(
-                            jnp.vdot(
-                                a_l.astype(jnp.float32), b_l.astype(jnp.float32)
-                            ),
+                            jnp.vdot(a_l.astype(jnp.float32), b_l.astype(jnp.float32)),
                             self.replicated,
                         )
                     )
@@ -707,8 +711,9 @@ class OWLQuantRunner:
                 c_k = jnp.asarray(1.0, jnp.float32)
 
             v_next = jax.tree_util.tree_map(
-                lambda vi, g: beta2 * vi
-                + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2),
+                lambda vi, g: (
+                    beta2 * vi + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2)
+                ),
                 v,
                 grad,
             )
@@ -972,9 +977,7 @@ class OWLQuantRunner:
                 if m
             ]
             gg_parts = [
-                jax.lax.with_sharding_constraint(
-                    jnp.vdot(gf_l, gf_l), self.replicated
-                )
+                jax.lax.with_sharding_constraint(jnp.vdot(gf_l, gf_l), self.replicated)
                 for gf_l, m in zip(gf_leaves, m_iter)
                 if m
             ]
@@ -987,9 +990,7 @@ class OWLQuantRunner:
             )
             cand_nd_leaves = [
                 (
-                    p_l.astype(jnp.float32)
-                    + dt_l.astype(jnp.float32)
-                    - nd_coeff * gf_l
+                    p_l.astype(jnp.float32) + dt_l.astype(jnp.float32) - nd_coeff * gf_l
                 ).astype(p_l.dtype)
                 if m
                 else p_l
@@ -1241,7 +1242,9 @@ class OWLQuantRunner:
         val, grad = self._vg_jit(self._clone_params_jit(params), macro_batch)
         if warm_precond is not None and warm_precond[0] is not None:
             v_init = jax.device_put(
-                jax.tree_util.tree_map(lambda x: x.astype(jnp.float32), warm_precond[0]),
+                jax.tree_util.tree_map(
+                    lambda x: x.astype(jnp.float32), warm_precond[0]
+                ),
                 self.param_sharding,
             )
             init_step = max(0, int(warm_precond[1]))
@@ -1280,7 +1283,9 @@ class OWLQuantRunner:
             return state.oracle_state.v, int(state.oracle_state.step)
         return None
 
-    def refresh(self, params, state: HostOWLQuantState, macro_batch) -> HostOWLQuantState:
+    def refresh(
+        self, params, state: HostOWLQuantState, macro_batch
+    ) -> HostOWLQuantState:
         val, grad = self._vg_jit(self._clone_params_jit(params), macro_batch)
         _, gnorm = self._finite_and_norm_jit(grad)
         if self.cfg.clear_lbfgs_on_refresh:
@@ -1362,7 +1367,9 @@ class OWLQuantRunner:
             gtan_l1_unsched,
             gtan_data_unsched,
             free_total_arr,
-        ) = self._update_v_and_diag_jit(params, grad, ost.v, step_t, base_lr_arr, scales)
+        ) = self._update_v_and_diag_jit(
+            params, grad, ost.v, step_t, base_lr_arr, scales
+        )
         ost.v = v_next
         ost.step += 1
         free_total = float(free_total_arr)
@@ -1541,7 +1548,10 @@ class OWLQuantRunner:
         if accepted:
             if used_restoration:
                 best_p = self._restoration_candidate_jit(
-                    params, dqn_data, jnp.asarray(restoration_scale, jnp.float32), scales
+                    params,
+                    dqn_data,
+                    jnp.asarray(restoration_scale, jnp.float32),
+                    scales,
                 )
             else:
                 best_p = self._build_candidate_jit(
@@ -1684,7 +1694,9 @@ class PTQRunner:
         self.qhi = float(cfg.quant_hi)
         mode = (cfg.ptq_mode or "rtn").lower()
         if mode not in ("rtn", "rtz"):
-            raise ValueError(f"Unsupported ptq_mode {cfg.ptq_mode!r}; choose 'rtn' or 'rtz'.")
+            raise ValueError(
+                f"Unsupported ptq_mode {cfg.ptq_mode!r}; choose 'rtn' or 'rtz'."
+            )
         self.mode = mode
 
         if params_like is not None or not self._has_filter:
@@ -1703,9 +1715,7 @@ class PTQRunner:
             self.target_mask = None
 
         q_fn = (
-            round_toward_zero_half_quant
-            if self.mode == "rtz"
-            else round_to_half_quant
+            round_toward_zero_half_quant if self.mode == "rtz" else round_to_half_quant
         )
         qtype, qbits, qstep, qlo, qhi = (
             self.qtype,
@@ -1753,9 +1763,7 @@ class PTQRunner:
                 ]
                 return jax.tree_util.tree_unflatten(treedef, out)
 
-            self._quant_jit = jax.jit(
-                _selective_ptq, out_shardings=self.param_sharding
-            )
+            self._quant_jit = jax.jit(_selective_ptq, out_shardings=self.param_sharding)
 
     def init(
         self,

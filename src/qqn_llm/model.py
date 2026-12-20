@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from qqn_llm.config import ModelConfig
 
@@ -50,9 +52,27 @@ class _TinyGemma4Block(nn.Module):
         b, t, _ = x.shape
         h = _RMSNorm()(x)
 
-        q = nn.Dense(self.num_heads * self.head_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="q_proj")(h)
-        k = nn.Dense(self.num_kv_heads * self.head_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="k_proj")(h)
-        v = nn.Dense(self.num_kv_heads * self.head_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="v_proj")(h)
+        q = nn.Dense(
+            self.num_heads * self.head_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="q_proj",
+        )(h)
+        k = nn.Dense(
+            self.num_kv_heads * self.head_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="k_proj",
+        )(h)
+        v = nn.Dense(
+            self.num_kv_heads * self.head_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="v_proj",
+        )(h)
 
         q = q.reshape(b, t, self.num_heads, self.head_dim)
         k = k.reshape(b, t, self.num_kv_heads, self.head_dim)
@@ -63,23 +83,62 @@ class _TinyGemma4Block(nn.Module):
             k = jnp.repeat(k, repeats, axis=2)
             v = jnp.repeat(v, repeats, axis=2)
 
-        scale = jnp.asarray(self.head_dim ** -0.5, dtype=jnp.float32)
-        attn_logits = jnp.einsum("bthd,bshd->bhts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
-        attn_logits = jnp.where(causal_mask, attn_logits, jnp.asarray(-1e9, jnp.float32))
+        scale = jnp.asarray(self.head_dim**-0.5, dtype=jnp.float32)
+        attn_logits = (
+            jnp.einsum("bthd,bshd->bhts", q.astype(jnp.float32), k.astype(jnp.float32))
+            * scale
+        )
+        attn_logits = jnp.where(
+            causal_mask, attn_logits, jnp.asarray(-1e9, jnp.float32)
+        )
         attn_weights = jax.nn.softmax(attn_logits, axis=-1).astype(self.dtype)
-        attn_out = jnp.einsum("bhts,bshd->bthd", attn_weights, v).reshape(b, t, self.num_heads * self.head_dim)
-        attn_out = nn.Dense(self.embed_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="o_proj")(attn_out)
+        attn_out = jnp.einsum("bhts,bshd->bthd", attn_weights, v).reshape(
+            b, t, self.num_heads * self.head_dim
+        )
+        attn_out = nn.Dense(
+            self.embed_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="o_proj",
+        )(attn_out)
         x = x + attn_out
 
         # GeGLU MLP
         h2 = _RMSNorm()(x)
-        gate = nn.gelu(nn.Dense(self.hidden_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="gate_proj")(h2))
-        up = nn.Dense(self.hidden_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="up_proj")(h2)
-        down = nn.Dense(self.embed_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="down_proj")(gate * up)
+        gate = nn.gelu(
+            nn.Dense(
+                self.hidden_dim,
+                use_bias=False,
+                dtype=self.dtype,
+                param_dtype=self.dtype,
+                name="gate_proj",
+            )(h2)
+        )
+        up = nn.Dense(
+            self.hidden_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="up_proj",
+        )(h2)
+        down = nn.Dense(
+            self.embed_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="down_proj",
+        )(gate * up)
         x = x + down
 
         # Per-Layer Embedding (PLE) residual gate (mirrors Gemma 4 E2B/E4B)
-        ple_proj = nn.Dense(self.embed_dim, use_bias=False, dtype=self.dtype, param_dtype=self.dtype, name="ple_proj")(ple_vec)
+        ple_proj = nn.Dense(
+            self.embed_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=self.dtype,
+            name="ple_proj",
+        )(ple_vec)
         x = x + ple_proj
         return x
 
@@ -284,7 +343,9 @@ def build_model_and_params(
         key = jax.random.PRNGKey(seed)
         dummy = jnp.zeros((1, 16), dtype=jnp.int32)
         variables = model.init(key, dummy)
-        params = jax.tree_util.tree_map(lambda x: x.astype(master_dtype), variables["params"])
+        params = jax.tree_util.tree_map(
+            lambda x: x.astype(master_dtype), variables["params"]
+        )
         param_sharding = make_fsdp_sharding(params, mesh)
         params = jax.device_put(params, param_sharding)
 
@@ -322,7 +383,10 @@ def build_model_and_params(
 
     if cfg.remat:
         model_cls = _wrap_gemma4_with_remat(model_cls)
-        print(f"[qqn-llm] Enabled per-layer nn.remat gradient checkpointing on {model_cls.__name__}.", flush=True)
+        print(
+            f"[qqn-llm] Enabled per-layer nn.remat gradient checkpointing on {model_cls.__name__}.",
+            flush=True,
+        )
 
     model = model_cls()
     ckpt_path = _resolve_gemma4_checkpoint(gm, cfg.checkpoint, cfg.variant)

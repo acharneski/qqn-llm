@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator
 
 import jax.numpy as jnp
 import numpy as np
@@ -103,7 +103,9 @@ def _tokenize_pairs(
     eot_id = getattr(special, "END_OF_TURN", None)
 
     for i, (prompt, response) in enumerate(pairs):
-        formatted_prompt = _format_chat_prompt(prompt, tokenizer) if chat_format else prompt
+        formatted_prompt = (
+            _format_chat_prompt(prompt, tokenizer) if chat_format else prompt
+        )
         p_ids = list(tokenizer.encode(formatted_prompt, add_bos=True))
         r_ids = list(tokenizer.encode(response, add_bos=False))
         tail = [eot_id, eos_id] if (chat_format and eot_id is not None) else [eos_id]
@@ -193,9 +195,7 @@ class DatasetBundle:
             )
 
 
-def load_dataset_bundle(
-    cfg: DataConfig, vocab_size: int, seed: int
-) -> DatasetBundle:
+def load_dataset_bundle(cfg: DataConfig, vocab_size: int, seed: int) -> DatasetBundle:
     if cfg.source == "synthetic":
         train_arr = _make_synthetic_split(
             cfg.train_examples, cfg.seq_len, vocab_size, seed
@@ -214,7 +214,9 @@ def load_dataset_bundle(
         f"(seq_len={cfg.seq_len}, chat_format={use_chat})...",
         flush=True,
     )
-    train_arr = _tokenize_pairs(train_pairs, cfg.seq_len, tokenizer, chat_format=use_chat)
+    train_arr = _tokenize_pairs(
+        train_pairs, cfg.seq_len, tokenizer, chat_format=use_chat
+    )
     val_arr = _tokenize_pairs(val_pairs, cfg.seq_len, tokenizer, chat_format=use_chat)
     print("[qqn-llm] Dataset tokenization complete.", flush=True)
     return DatasetBundle(train_arr, val_arr, cfg, seed)

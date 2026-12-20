@@ -10,7 +10,8 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from qqn_llm.checkpoint import restore_checkpoint, save_checkpoint
 from qqn_llm.config import OptimizerConfig, load_config
@@ -37,9 +38,7 @@ def test_owl_quant_beats_rtz_and_midpoint_on_anisotropic_no_worse_problem():
     sens_target = jnp.asarray(
         1.0 + 0.02 * rng.standard_normal((32,)), dtype=jnp.float32
     )
-    flat_init = jnp.asarray(
-        0.25 + 0.1 * rng.standard_normal((256,)), dtype=jnp.float32
-    )
+    flat_init = jnp.asarray(0.25 + 0.1 * rng.standard_normal((256,)), dtype=jnp.float32)
     # Start slightly off-minimum on `sensitive` so shrinking `sensitive` toward 0 hurts loss,
     # while ensuring the discrete 8-bit lattice contains feasible points with L_train <= init_loss!
     p0 = {
@@ -225,7 +224,9 @@ def test_owl_quant_int8_per_channel_and_orbax_checkpoint_roundtrip(tmp_path):
     mesh, sharding = _single_device_mesh_and_sharding()
     rng = np.random.default_rng(17)
 
-    sens_target = jnp.asarray(1.8 + 0.05 * rng.standard_normal((64,)), dtype=jnp.float32)
+    sens_target = jnp.asarray(
+        1.8 + 0.05 * rng.standard_normal((64,)), dtype=jnp.float32
+    )
     proj_init = jnp.asarray(
         rng.standard_normal((64, 256)).astype(np.float32)
         * np.geomspace(2e-3, 0.4, num=64).astype(np.float32)[:, None]
@@ -275,7 +276,12 @@ def test_owl_quant_int8_per_channel_and_orbax_checkpoint_roundtrip(tmp_path):
     assert final_stats["quant_boundary_frac"] == 1.0
     assert final_stats["quant_l1_error"] == 0.0
 
-    bf16_dir = save_checkpoint(p, tmp_path / "ckpt_bf16", dtype="bfloat16", metadata={"model_variant": "tiny_smoke"})
+    bf16_dir = save_checkpoint(
+        p,
+        tmp_path / "ckpt_bf16",
+        dtype="bfloat16",
+        metadata={"model_variant": "tiny_smoke"},
+    )
     int8_dir = save_checkpoint(
         p,
         tmp_path / "ckpt_int8",
@@ -283,13 +289,27 @@ def test_owl_quant_int8_per_channel_and_orbax_checkpoint_roundtrip(tmp_path):
         quant_scales=scales,
         metadata={"model_variant": "tiny_smoke"},
     )
-    bf16_bytes = sum(f.stat().st_size for f in bf16_dir.rglob("*") if f.is_file() and f.name != "checkpoint_meta.json")
-    int8_bytes = sum(f.stat().st_size for f in int8_dir.rglob("*") if f.is_file() and f.name != "checkpoint_meta.json")
-    assert int8_bytes < bf16_bytes * 0.72, f"Expected packed int8 ({int8_bytes}B) < 0.72 * bf16 ({bf16_bytes}B)"
+    bf16_bytes = sum(
+        f.stat().st_size
+        for f in bf16_dir.rglob("*")
+        if f.is_file() and f.name != "checkpoint_meta.json"
+    )
+    int8_bytes = sum(
+        f.stat().st_size
+        for f in int8_dir.rglob("*")
+        if f.is_file() and f.name != "checkpoint_meta.json"
+    )
+    assert int8_bytes < bf16_bytes * 0.72, (
+        f"Expected packed int8 ({int8_bytes}B) < 0.72 * bf16 ({bf16_bytes}B)"
+    )
 
-    restored_f32 = restore_checkpoint(int8_dir, sharding=sharding, dequant_dtype=jnp.float32)
+    restored_f32 = restore_checkpoint(
+        int8_dir, sharding=sharding, dequant_dtype=jnp.float32
+    )
     for k in ("norm", "proj"):
-        np.testing.assert_allclose(np.asarray(restored_f32[k]), np.asarray(p[k]), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            np.asarray(restored_f32[k]), np.asarray(p[k]), rtol=1e-6, atol=1e-6
+        )
 
 
 def test_int8_fsdp_stash_to_single_device_serve_roundtrip(tmp_path):
@@ -360,7 +380,7 @@ import jax
 from qqn_llm.serve import Gemma4InferenceEngine, run_quant_behavior_eval
 
 assert len(jax.devices()) == 1
-ckpt = {str(out_dir / 'checkpoints' / 'owl_int8_fsdp_final')!r}
+ckpt = {str(out_dir / "checkpoints" / "owl_int8_fsdp_final")!r}
 engine = Gemma4InferenceEngine(ckpt, variant="tiny_smoke", dtype="bfloat16")
 assert engine.metadata["checkpoint_dtype"] == "int8"
 summary = run_quant_behavior_eval(engine, max_new_tokens=16)
@@ -379,7 +399,9 @@ assert summary["mean_tokens_per_second"] > 0.0
         text=True,
         check=False,
     )
-    assert p_train.returncode == 0, f"TRAIN STDOUT:\n{p_train.stdout}\nSTDERR:\n{p_train.stderr}"
+    assert p_train.returncode == 0, (
+        f"TRAIN STDOUT:\n{p_train.stdout}\nSTDERR:\n{p_train.stderr}"
+    )
 
     env1 = os.environ.copy()
     env1["JAX_PLATFORMS"] = "cpu"
@@ -393,7 +415,9 @@ assert summary["mean_tokens_per_second"] > 0.0
         text=True,
         check=False,
     )
-    assert p_serve.returncode == 0, f"SERVE STDOUT:\n{p_serve.stdout}\nSTDERR:\n{p_serve.stderr}"
+    assert p_serve.returncode == 0, (
+        f"SERVE STDOUT:\n{p_serve.stdout}\nSTDERR:\n{p_serve.stderr}"
+    )
 
 
 def test_owl_quant_configs_parse_cleanly():
@@ -554,11 +578,11 @@ assert res["final_quant_l1_error"] <= 1e-6
 # Verify Phase 1 MLP weights stayed 100% pinned during Phase 2, and bf16 layers stayed untouched!
 bundle = build_model_and_params(cfg.model, seed=cfg.seed, fsdp_axis_size=1)
 init_p = bundle.params
-p_step4 = restore_checkpoint({str(out_dir / 'checkpoints' / 'prog_owl_8bit_step_4')!r})
-p_final = restore_checkpoint({str(out_dir / 'checkpoints' / 'prog_owl_8bit_final')!r})
+p_step4 = restore_checkpoint({str(out_dir / "checkpoints" / "prog_owl_8bit_step_4")!r})
+p_final = restore_checkpoint({str(out_dir / "checkpoints" / "prog_owl_8bit_final")!r})
 meta = json.loads(
-    ({str(out_dir / 'checkpoints' / 'prog_owl_8bit_final' / 'checkpoint_meta.json')!r} and
-     open({str(out_dir / 'checkpoints' / 'prog_owl_8bit_final' / 'checkpoint_meta.json')!r}).read())
+    ({str(out_dir / "checkpoints" / "prog_owl_8bit_final" / "checkpoint_meta.json")!r} and
+     open({str(out_dir / "checkpoints" / "prog_owl_8bit_final" / "checkpoint_meta.json")!r}).read())
 )
 assert meta["mixed_precision"] is True
 assert meta["quantized_params"] == res["quant_target_params"]
@@ -590,7 +614,7 @@ import jax
 from qqn_llm.serve import Gemma4InferenceEngine, run_quant_behavior_eval
 
 assert len(jax.devices()) == 1
-ckpt = {str(out_dir / 'checkpoints' / 'prog_owl_8bit_final')!r}
+ckpt = {str(out_dir / "checkpoints" / "prog_owl_8bit_final")!r}
 engine = Gemma4InferenceEngine(ckpt, variant="tiny_smoke", dtype="bfloat16")
 assert engine.metadata["checkpoint_dtype"] == "int8"
 assert engine.metadata["mixed_precision"] is True
@@ -610,7 +634,9 @@ assert summary["mean_tokens_per_second"] > 0.0
         text=True,
         check=False,
     )
-    assert p_train.returncode == 0, f"TRAIN STDOUT:\n{p_train.stdout}\nSTDERR:\n{p_train.stderr}"
+    assert p_train.returncode == 0, (
+        f"TRAIN STDOUT:\n{p_train.stdout}\nSTDERR:\n{p_train.stderr}"
+    )
 
     env1 = os.environ.copy()
     env1["JAX_PLATFORMS"] = "cpu"
@@ -624,4 +650,6 @@ assert summary["mean_tokens_per_second"] > 0.0
         text=True,
         check=False,
     )
-    assert p_serve.returncode == 0, f"SERVE STDOUT:\n{p_serve.stdout}\nSTDERR:\n{p_serve.stderr}"
+    assert p_serve.returncode == 0, (
+        f"SERVE STDOUT:\n{p_serve.stdout}\nSTDERR:\n{p_serve.stderr}"
+    )

@@ -32,12 +32,14 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from qqn_jax import (
     AdamOracle,
     AdamPreconditionedLBFGSOracle,
@@ -130,8 +132,16 @@ def _propose_bounded_hermite_candidate(
         if h <= 1e-7:
             continue
         secant = (f1 - f0) / h
-        m0_eff = -m0 if (secant != 0.0 and m0 * secant < 0.0 and f1 < f0 and m0 > 0.0) else m0
-        m1_eff = -m1 if (secant != 0.0 and m1 * secant < 0.0 and f1 > f0 and m1 < 0.0) else m1
+        m0_eff = (
+            -m0
+            if (secant != 0.0 and m0 * secant < 0.0 and f1 < f0 and m0 > 0.0)
+            else m0
+        )
+        m1_eff = (
+            -m1
+            if (secant != 0.0 and m1 * secant < 0.0 and f1 > f0 and m1 < 0.0)
+            else m1
+        )
 
         A = 6.0 * f0 + 3.0 * h * m0_eff - 6.0 * f1 + 3.0 * h * m1_eff
         B = -6.0 * f0 - 4.0 * h * m0_eff + 6.0 * f1 - 2.0 * h * m1_eff
@@ -376,7 +386,9 @@ class QQNRunner:
                 return tree_add_scaled(params, scale, g_tan), scale
             if t_mode == "reparam":
                 scale = 0.25 * tau
-                return tree_add_scaled(params, scale, g_tan), jnp.asarray(0.25, jnp.float32)
+                return tree_add_scaled(params, scale, g_tan), jnp.asarray(
+                    0.25, jnp.float32
+                )
             gnorm_sq = tree_vdot(grad, grad, accum_dtype=jnp.float32)
             safe_scale = jnp.asarray(1.0, jnp.float32) / (
                 jnp.asarray(1.0, jnp.float32) + gnorm_sq
@@ -425,8 +437,9 @@ class QQNRunner:
         def _preview_v_and_gpre_fn(grad, v, step_arr, base_lr_arr):
             c_k = _clip_scale_fn(grad)
             v_next = jax.tree_util.tree_map(
-                lambda vi, g: beta2 * vi
-                + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2),
+                lambda vi, g: (
+                    beta2 * vi + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2)
+                ),
                 v,
                 grad,
             )
@@ -500,14 +513,18 @@ class QQNRunner:
         def _lbfgs_pair_fn(params, new_params, grad, new_grad):
             s = jax.tree_util.tree_map(
                 lambda a, b: (a - b).astype(
-                    jnp.bfloat16 if a.dtype == jnp.bfloat16 or a.size >= 4096 else a.dtype
+                    jnp.bfloat16
+                    if a.dtype == jnp.bfloat16 or a.size >= 4096
+                    else a.dtype
                 ),
                 new_params,
                 params,
             )
             y = jax.tree_util.tree_map(
                 lambda a, b: (a - b).astype(
-                    jnp.bfloat16 if a.dtype == jnp.bfloat16 or a.size >= 4096 else a.dtype
+                    jnp.bfloat16
+                    if a.dtype == jnp.bfloat16 or a.size >= 4096
+                    else a.dtype
                 ),
                 new_grad,
                 grad,
@@ -538,8 +555,9 @@ class QQNRunner:
         def _adam_diag_tangent_fn(grad, v, step_arr, eff_lr_arr):
             c_k = _clip_scale_fn(grad)
             v_eff = jax.tree_util.tree_map(
-                lambda vi, g: beta2 * vi
-                + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2),
+                lambda vi, g: (
+                    beta2 * vi + (1.0 - beta2) * ((c_k * g.astype(jnp.float32)) ** 2)
+                ),
                 v,
                 grad,
             )
@@ -568,9 +586,7 @@ class QQNRunner:
         assert self.oracle is not None
         oracle_shapes = jax.eval_shape(self.oracle.init, params)
         oracle_sharding = make_fsdp_sharding(oracle_shapes, self.mesh)
-        self._oracle_init_jit = jax.jit(
-            self.oracle.init, out_shardings=oracle_sharding
-        )
+        self._oracle_init_jit = jax.jit(self.oracle.init, out_shardings=oracle_sharding)
         self._oracle_dir_jit = jax.jit(
             self.oracle.direction,
             out_shardings=(self.param_sharding, oracle_sharding),
@@ -662,7 +678,9 @@ class QQNRunner:
         ):
             r = self._loop2_step_jit(r, s_i, y_i, rho_arr, alpha_i)
 
-        g_pre_unsched = self._scale_jit(jnp.asarray(-float(state.gamma), jnp.float32), grad)
+        g_pre_unsched = self._scale_jit(
+            jnp.asarray(-float(state.gamma), jnp.float32), grad
+        )
         qn_dir, g_pre_sched = self._finalize_lbfgs_dir_jit(
             r, grad, g_pre_unsched, lr_mult_arr
         )
@@ -810,7 +828,9 @@ class QQNRunner:
                         eff_lr,
                     )
                 else:
-                    g_pre_raw = jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), qn_dir)
+                    g_pre_raw = jax.tree_util.tree_map(
+                        lambda x: jnp.array(x, copy=True), qn_dir
+                    )
             else:
                 g_pre_raw = None
 
@@ -987,9 +1007,7 @@ class QQNRunner:
         else:
             val_only = grad_unused_after_step and self.path_strategy != "spline"
             best_t = init_step
-            best_v, best_g, best_ok, best_gnorm, _ = eval_t(
-                best_t, value_only=val_only
-            )
+            best_v, best_g, best_ok, best_gnorm, _ = eval_t(best_t, value_only=val_only)
             accepted = best_ok and (best_v <= state.value + c1 * best_t * slope0)
             ls_iters = 1
 

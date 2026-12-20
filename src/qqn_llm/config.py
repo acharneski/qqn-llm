@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 import yaml
 
@@ -18,7 +18,7 @@ QuantBoundaryMode = Literal["sticky", "owl", "owl_snap"]
 @dataclass
 class ModelConfig:
     variant: Literal["tiny_smoke", "gemma4_e2b", "gemma4_e4b"] = "tiny_smoke"
-    checkpoint: Optional[str] = None
+    checkpoint: str | None = None
     dtype: Literal["bfloat16", "float32"] = "bfloat16"
     master_dtype: Literal["bfloat16", "float32"] = "bfloat16"
     remat: bool = True
@@ -35,7 +35,7 @@ class ModelConfig:
 @dataclass
 class DataConfig:
     source: Literal["synthetic", "gsm8k", "jsonl"] = "synthetic"
-    jsonl_path: Optional[str] = None
+    jsonl_path: str | None = None
     chat_format: bool = True
     seq_len: int = 128
     train_examples: int = 32
@@ -61,9 +61,9 @@ class TrainingConfig:
     stop_on_train_loss: float = 0.0
     stop_on_consecutive_stalls: int = 0
     # Optional quantization evaluation telemetry across all optimizers in the sweep
-    quant_eval_qtype: Optional[QuantQType] = None
+    quant_eval_qtype: QuantQType | None = None
     quant_eval_bits: int = 16
-    quant_eval_step: Optional[float] = None
+    quant_eval_step: float | None = None
     quant_eval_lo: float = -1.0
     quant_eval_hi: float = 1.0
 
@@ -103,7 +103,7 @@ class PhaseConfig:
     # OWL-like half-quantization & PTQ options
     quant_qtype: QuantQType = "bfloat16"
     quant_bits: int = 16
-    quant_step: Optional[float] = None
+    quant_step: float | None = None
     quant_lo: float = -1.0
     quant_hi: float = 1.0
     quant_region_mode: QuantRegionMode = "half_quant"
@@ -125,7 +125,7 @@ class OptimizerConfig:
     oracle: str = "lbfgs"
     history_size: int = 5
     line_search: str = "backtracking"  # backtracking | strong_wolfe | null | fixed
-    path_strategy: str = "quadratic"   # quadratic | monotone_quadratic | linear | spline
+    path_strategy: str = "quadratic"  # quadratic | monotone_quadratic | linear | spline
     tangent_mode: Literal["raw", "reparam", "scaled", "preconditioned"] = "raw"
     c1: float = 1e-6
     c2: float = 0.9
@@ -148,7 +148,7 @@ class OptimizerConfig:
     # OWL-like half-quantization & PTQ options
     quant_qtype: QuantQType = "bfloat16"
     quant_bits: int = 16
-    quant_step: Optional[float] = None
+    quant_step: float | None = None
     quant_lo: float = -1.0
     quant_hi: float = 1.0
     quant_region_mode: QuantRegionMode = "half_quant"
